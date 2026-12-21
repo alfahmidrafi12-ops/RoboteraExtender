@@ -15,6 +15,7 @@ import {
   Info,
   Loader2,
   Power,
+  RefreshCw,
   Router,
   Wifi,
 } from 'lucide-react';
@@ -88,6 +89,7 @@ export default function App() {
   const [showStaPass, setShowStaPass] = useState(false);
   const [showApPass, setShowApPass] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
+  const [canRetrySave, setCanRetrySave] = useState(false);
   const [feedback, setFeedback] = useState<StatusFeedback | null>(null);
   const [imageFailed, setImageFailed] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -97,8 +99,11 @@ export default function App() {
   const deviceRef = useRef<BleDeviceLike | null>(null);
   const characteristicRef = useRef<BleCharacteristicLike | null>(null);
   const disconnectHandlerRef = useRef<(() => void) | null>(null);
-  const expectedRestartRef = useRef(false);
+  const writeSucceededRef = useRef(false);
+  const isSavingRef = useRef(false);
   const manualDisconnectRef = useRef(false);
+  const writeAttemptIdRef = useRef(0);
+  const savingToastIdRef = useRef<number | null>(null);
 
   const dismissToast = useCallback((id: number) => {
     const timer = toastTimersRef.current.get(id);
@@ -125,15 +130,14 @@ export default function App() {
     [dismissToast]
   );
 
-  const cleanupDevice = useCallback(() => {
-    if (deviceRef.current && disconnectHandlerRef.current) {
-      deviceRef.current.removeEventListener(
+  const detachDisconnectListener = useCallback((device: BleDeviceLike | null) => {
+    if (device && disconnectHandlerRef.current) {
+      device.removeEventListener(
         'gattserverdisconnected',
         disconnectHandlerRef.current
       );
     }
     disconnectHandlerRef.current = null;
-    characteristicRef.current = null;
   }, []);
 
   useEffect(() => {
@@ -141,72 +145,68 @@ export default function App() {
     return () => {
       timers.forEach((timerId) => window.clearTimeout(timerId));
       timers.clear();
-      cleanupDevice();
+      detachDisconnectListener(deviceRef.current);
       if (deviceRef.current?.gatt?.connected) {
         deviceRef.current.gatt.disconnect();
       }
     };
-  }, [cleanupDevice]);
+  }, [detachDisconnectListener]);
 
-  const handleConnect = useCallback(async () => {
-    const unavailable = getBluetoothUnavailableReason();
-    const bluetooth = getWebBluetooth();
-
-    if (unavailable || !bluetooth) {
-      const msg =
-        unavailable || 'Web Bluetooth is unavailable. Use Chrome or Edge over HTTPS.';
-      setFeedback({ tone: 'error', message: msg });
-      pushToast('error', msg, 5500);
-      return;
-    }
-
-    cleanupDevice();
-    if (deviceRef.current?.gatt?.connected) {
-      manualDisconnectRef.current = true;
-      expectedRestartRef.current = false;
-      deviceRef.current.gatt.disconnect();
-    }
-
-    expectedRestartRef.current = false;
-    manualDisconnectRef.current = false;
-    setConnectionState('connecting');
-    setFeedback({ tone: 'loading', message: 'Scanning...' });
-    const toastId = pushToast('loading', 'Scanning...', 0);
-
-    try {
-      const device = await bluetooth.requestDevice({
-        filters: [{ namePrefix: BLE_CONTRACT.namePrefix }],
-        optionalServices: [BLE_CONTRACT.serviceUuid],
-      });
-
+  const attachDeviceAndConnect = useCallback(
+    async (device: BleDeviceLike): Promise<BleCharacteristicLike> => {
       const resolvedName = device.name || BLE_CONTRACT.namePrefix;
+
+      detachDisconnectListener(deviceRef.current);
       deviceRef.current = device;
 
       const onDisconnected = () => {
-        const wasRestart = expectedRestartRef.current;
+        const hadSucceeded = writeSucceededRef.current;
+        const wasSaving = isSavingRef.current;
         const wasManual = manualDisconnectRef.current;
-        expectedRestartRef.current = false;
-        manualDisconnectRef.current = false;
 
+        writeSucceededRef.current = false;
+        isSavingRef.current = false;
+        manualDisconnectRef.current = false;
         characteristicRef.current = null;
+
         setConnectionState('disconnected');
         setIsSaving(false);
 
-        if (wasRestart) {
+        if (hadSucceeded) {
+          // Expected reboot after the BLE write finished cleanly
+          setCanRetrySave(false);
           setFeedback({
             tone: 'success',
-            message: 'Saved! Device restarting...',
+            message: 'Saved! Device is restarting...',
           });
-        } else if (wasManual) {
+          return;
+        }
+
+        if (wasManual) {
+          setCanRetrySave(false);
           setFeedback({ tone: 'info', message: 'Disconnected.' });
           pushToast('info', 'Disconnected.');
-        } else {
-          setFeedback({
-            tone: 'error',
-            message: `Lost connection to ${resolvedName}.`,
-          });
-          pushToast('error', 'Device disconnected.', 5000);
+          return;
         }
+
+        if (wasSaving) {
+          // Unexpected disconnect mid-write: invalidate attempt, dismiss loading toast, keep inputs, enable retry
+          writeAttemptIdRef.current++;
+          if (savingToastIdRef.current !== null) {
+            dismissToast(savingToastIdRef.current);
+            savingToastIdRef.current = null;
+          }
+          setCanRetrySave(true);
+          const msg =
+            'Device disconnected before settings finished saving. Your inputs are kept — click Reconnect & Retry.';
+          setFeedback({ tone: 'error', message: msg });
+          pushToast('error', 'Disconnected while saving.', 5500);
+          return;
+        }
+
+        const msg = `Lost connection to ${resolvedName}.`;
+        setFeedback({ tone: 'error', message: msg });
+        pushToast('error', 'Device disconnected.', 5000);
       };
 
       disconnectHandlerRef.current = onDisconnected;
@@ -225,15 +225,123 @@ export default function App() {
       characteristicRef.current = characteristic;
       setDeviceName(resolvedName);
       setConnectionState('connected');
+      return characteristic;
+    },
+    [detachDisconnectListener, dismissToast, pushToast]
+  );
+
+  const performWrite = useCallback(
+    async (
+      characteristic: BleCharacteristicLike,
+      targetConfig: ProvisioningConfig
+    ): Promise<boolean> => {
+      const attemptId = ++writeAttemptIdRef.current;
+      const bytes = encodeProvisioningPayload(targetConfig);
+
+      writeSucceededRef.current = false;
+      isSavingRef.current = true;
+      setIsSaving(true);
+      setCanRetrySave(false);
+      setFeedback({ tone: 'loading', message: 'Sending Wi-Fi settings...' });
+      const toastId = pushToast('loading', 'Sending settings...', 0);
+      savingToastIdRef.current = toastId;
+
+      try {
+        await writeProvisioningPayload(characteristic, bytes, () =>
+          Boolean(deviceRef.current?.gatt?.connected)
+        );
+
+        // Guard against a stale write resolving after an unexpected disconnect/timeout
+        if (writeAttemptIdRef.current !== attemptId) {
+          return false;
+        }
+
+        writeSucceededRef.current = true;
+        isSavingRef.current = false;
+        savingToastIdRef.current = null;
+        setIsSaving(false);
+        setCanRetrySave(false);
+        dismissToast(toastId);
+
+        setFeedback({
+          tone: 'success',
+          message: 'Saved! Device is restarting...',
+        });
+        pushToast('success', 'Saved! Device is restarting...', 6000);
+        return true;
+      } catch (error) {
+        if (writeAttemptIdRef.current !== attemptId) {
+          return false;
+        }
+
+        writeSucceededRef.current = false;
+        isSavingRef.current = false;
+        savingToastIdRef.current = null;
+        setIsSaving(false);
+        setCanRetrySave(true);
+        dismissToast(toastId);
+
+        const formatted = formatBleError(error, 'write');
+        if (
+          formatted.disconnected ||
+          !deviceRef.current?.gatt?.connected
+        ) {
+          characteristicRef.current = null;
+          setConnectionState('disconnected');
+        }
+
+        setFeedback({ tone: 'error', message: formatted.message });
+        pushToast('error', formatted.message, 6000);
+        return false;
+      }
+    },
+    [dismissToast, pushToast]
+  );
+
+  const handleConnect = useCallback(async () => {
+    const unavailable = getBluetoothUnavailableReason();
+    const bluetooth = getWebBluetooth();
+
+    if (unavailable || !bluetooth) {
+      const msg =
+        unavailable || 'Web Bluetooth is unavailable. Use Chrome or Edge over HTTPS.';
+      setFeedback({ tone: 'error', message: msg });
+      pushToast('error', msg, 5500);
+      return;
+    }
+
+    if (deviceRef.current?.gatt?.connected) {
+      manualDisconnectRef.current = true;
+      writeSucceededRef.current = false;
+      deviceRef.current.gatt.disconnect();
+    }
+
+    writeSucceededRef.current = false;
+    isSavingRef.current = false;
+    manualDisconnectRef.current = false;
+    setIsSaving(false);
+    setConnectionState('connecting');
+    setFeedback({ tone: 'loading', message: 'Scanning...' });
+    const toastId = pushToast('loading', 'Scanning...', 0);
+
+    try {
+      const device = await bluetooth.requestDevice({
+        filters: [{ namePrefix: BLE_CONTRACT.namePrefix }],
+        optionalServices: [BLE_CONTRACT.serviceUuid],
+      });
+
+      await attachDeviceAndConnect(device);
       setErrors({});
       dismissToast(toastId);
-      setFeedback({ tone: 'success', message: `Connected to ${resolvedName}.` });
+      setFeedback({
+        tone: 'success',
+        message: `Connected to ${device.name || BLE_CONTRACT.namePrefix}.`,
+      });
       pushToast('success', 'Connected');
     } catch (error) {
       dismissToast(toastId);
-      cleanupDevice();
-      deviceRef.current = null;
-      setDeviceName(null);
+      detachDisconnectListener(deviceRef.current);
+      characteristicRef.current = null;
       setConnectionState('disconnected');
 
       const formatted = formatBleError(error, 'connect');
@@ -244,20 +352,105 @@ export default function App() {
         pushToast('error', formatted.message, 5500);
       }
     }
-  }, [cleanupDevice, dismissToast, pushToast]);
+  }, [attachDeviceAndConnect, detachDisconnectListener, dismissToast, pushToast]);
+
+  const handleReconnectAndRetry = useCallback(async () => {
+    const validation = validateProvisioningConfig(config);
+    if (Object.keys(validation).length > 0) {
+      setErrors(validation);
+      const first =
+        validation.sta_ssid ||
+        validation.sta_pass ||
+        validation.ap_ssid ||
+        validation.ap_pass ||
+        'Please check your Wi-Fi details.';
+      setFeedback({ tone: 'error', message: first });
+      return;
+    }
+
+    // If still connected with a valid characteristic, just retry writing immediately
+    if (deviceRef.current?.gatt?.connected && characteristicRef.current) {
+      await performWrite(characteristicRef.current, config);
+      return;
+    }
+
+    const unavailable = getBluetoothUnavailableReason();
+    const bluetooth = getWebBluetooth();
+    if (unavailable || !bluetooth) {
+      const msg =
+        unavailable || 'Web Bluetooth is unavailable. Use Chrome or Edge over HTTPS.';
+      setFeedback({ tone: 'error', message: msg });
+      pushToast('error', msg, 5500);
+      return;
+    }
+
+    writeSucceededRef.current = false;
+    isSavingRef.current = false;
+    manualDisconnectRef.current = false;
+    setConnectionState('connecting');
+    setFeedback({ tone: 'loading', message: 'Reconnecting...' });
+    const toastId = pushToast('loading', 'Reconnecting...', 0);
+
+    try {
+      let characteristic: BleCharacteristicLike | null = null;
+
+      // Try reconnecting to previously paired device first without reopening picker
+      if (deviceRef.current?.gatt) {
+        try {
+          characteristic = await attachDeviceAndConnect(deviceRef.current);
+        } catch {
+          characteristic = null;
+        }
+      }
+
+      // Fall back to browser device picker if direct reconnect failed
+      if (!characteristic) {
+        const device = await bluetooth.requestDevice({
+          filters: [{ namePrefix: BLE_CONTRACT.namePrefix }],
+          optionalServices: [BLE_CONTRACT.serviceUuid],
+        });
+        characteristic = await attachDeviceAndConnect(device);
+      }
+
+      dismissToast(toastId);
+      await performWrite(characteristic, config);
+    } catch (error) {
+      dismissToast(toastId);
+      characteristicRef.current = null;
+      setConnectionState('disconnected');
+      setIsSaving(false);
+      setCanRetrySave(true);
+
+      const formatted = formatBleError(error, 'connect');
+      if (formatted.cancelled) {
+        setFeedback({
+          tone: 'info',
+          message: 'Reconnect cancelled. Your inputs are still saved here.',
+        });
+      } else {
+        setFeedback({ tone: 'error', message: formatted.message });
+        pushToast('error', formatted.message, 5500);
+      }
+    }
+  }, [attachDeviceAndConnect, config, dismissToast, performWrite, pushToast]);
 
   const handleDisconnect = useCallback(() => {
-    expectedRestartRef.current = false;
+    writeSucceededRef.current = false;
+    isSavingRef.current = false;
+    setIsSaving(false);
+    setCanRetrySave(false);
+    writeAttemptIdRef.current++;
+
     if (deviceRef.current?.gatt?.connected) {
       manualDisconnectRef.current = true;
       deviceRef.current.gatt.disconnect();
     } else {
-      cleanupDevice();
+      detachDisconnectListener(deviceRef.current);
+      characteristicRef.current = null;
       setConnectionState('disconnected');
-      setDeviceName(null);
       setFeedback({ tone: 'info', message: 'Disconnected.' });
     }
-  }, [cleanupDevice]);
+  }, [detachDisconnectListener]);
 
   const handleFieldChange = useCallback(
     (field: keyof ProvisioningConfig, value: string) => {
@@ -275,7 +468,7 @@ export default function App() {
   const handleSubmit = useCallback(
     async (e: FormEvent) => {
       e.preventDefault();
-      if (connectionState !== 'connected' || isSaving) return;
+      if (isSaving) return;
 
       const validation = validateProvisioningConfig(config);
       if (Object.keys(validation).length > 0) {
@@ -290,46 +483,29 @@ export default function App() {
         return;
       }
 
-      const characteristic = characteristicRef.current;
-      if (!characteristic || !deviceRef.current?.gatt?.connected) {
+      if (!deviceRef.current?.gatt?.connected || !characteristicRef.current) {
         setConnectionState('disconnected');
-        setFeedback({
-          tone: 'error',
-          message: 'Device disconnected. Click Connect Device to pair again.',
-        });
+        if (canRetrySave) {
+          await handleReconnectAndRetry();
+        } else {
+          setFeedback({
+            tone: 'error',
+            message: 'Device is disconnected. Click Connect Device to pair first.',
+          });
+        }
         return;
       }
 
-      const bytes = encodeProvisioningPayload(config);
-      setIsSaving(true);
-      setFeedback({ tone: 'loading', message: 'Sending JSON...' });
-      const toastId = pushToast('loading', 'Sending JSON...', 0);
-
-      try {
-        await writeProvisioningPayload(characteristic, bytes);
-        expectedRestartRef.current = true;
-        dismissToast(toastId);
-        setFeedback({
-          tone: 'success',
-          message: 'Saved! Device restarting...',
-        });
-        pushToast('success', 'Saved! Device restarting...', 5500);
-      } catch (error) {
-        expectedRestartRef.current = false;
-        dismissToast(toastId);
-        const formatted = formatBleError(error, 'write');
-        setFeedback({ tone: 'error', message: formatted.message });
-        pushToast('error', formatted.message, 5500);
-      } finally {
-        setIsSaving(false);
-      }
+      await performWrite(characteristicRef.current, config);
     },
-    [config, connectionState, dismissToast, isSaving, pushToast]
+    [canRetrySave, config, handleReconnectAndRetry, isSaving, performWrite]
   );
 
   const badge = BADGE_STYLES[connectionState];
   const isConnected = connectionState === 'connected';
-  const formDisabled = !isConnected || isSaving;
+  // Keep inputs readable and editable during retry state too; lock only when never connected or actively saving
+  const fieldsDisabled = (!isConnected && !canRetrySave) || isSaving;
+  const saveButtonDisabled = (!isConnected && !canRetrySave) || isSaving;
   const apPassLength = config.ap_pass.length;
 
   return (
@@ -439,25 +615,53 @@ export default function App() {
                 </div>
               )}
 
-              {/* Short inline status feedback */}
+              {/* Short inline status feedback + one-click Reconnect & Retry on write/disconnect error */}
               {feedback && (
                 <div
                   role={feedback.tone === 'error' ? 'alert' : 'status'}
-                  className={`flex items-start gap-2.5 rounded-lg border px-3.5 py-2.5 text-sm ${FEEDBACK_STYLES[feedback.tone]}`}
+                  className={`space-y-2.5 rounded-lg border px-3.5 py-2.5 text-sm ${FEEDBACK_STYLES[feedback.tone]}`}
                 >
-                  {feedback.tone === 'loading' && (
-                    <Loader2 className="mt-0.5 h-4 w-4 shrink-0 animate-spin text-amber-600" aria-hidden="true" />
+                  <div className="flex items-start gap-2.5">
+                    {feedback.tone === 'loading' && (
+                      <Loader2
+                        className="mt-0.5 h-4 w-4 shrink-0 animate-spin text-amber-600"
+                        aria-hidden="true"
+                      />
+                    )}
+                    {feedback.tone === 'success' && (
+                      <CheckCircle2
+                        className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600"
+                        aria-hidden="true"
+                      />
+                    )}
+                    {feedback.tone === 'error' && (
+                      <AlertCircle
+                        className="mt-0.5 h-4 w-4 shrink-0 text-rose-600"
+                        aria-hidden="true"
+                      />
+                    )}
+                    {feedback.tone === 'info' && (
+                      <Info
+                        className="mt-0.5 h-4 w-4 shrink-0 text-slate-500"
+                        aria-hidden="true"
+                      />
+                    )}
+                    <span className="leading-snug">{feedback.message}</span>
+                  </div>
+
+                  {canRetrySave && feedback.tone === 'error' && (
+                    <div className="pl-6.5">
+                      <button
+                        type="button"
+                        onClick={() => void handleReconnectAndRetry()}
+                        disabled={connectionState === 'connecting' || isSaving}
+                        className="inline-flex h-8 items-center gap-1.5 rounded-md border border-rose-300 bg-white px-3 text-xs font-semibold text-rose-800 transition-colors hover:bg-rose-100/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 disabled:opacity-50 whitespace-nowrap"
+                      >
+                        <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Reconnect &amp; Retry</span>
+                      </button>
+                    </div>
                   )}
-                  {feedback.tone === 'success' && (
-                    <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" aria-hidden="true" />
-                  )}
-                  {feedback.tone === 'error' && (
-                    <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-600" aria-hidden="true" />
-                  )}
-                  {feedback.tone === 'info' && (
-                    <Info className="mt-0.5 h-4 w-4 shrink-0 text-slate-500" aria-hidden="true" />
-                  )}
-                  <span className="leading-snug">{feedback.message}</span>
                 </div>
               )}
             </div>
@@ -467,7 +671,7 @@ export default function App() {
             {/* Provisioning Form */}
             <form onSubmit={(e) => void handleSubmit(e)} noValidate className="space-y-5">
               {/* Main Router */}
-              <fieldset disabled={formDisabled} className="space-y-3.5">
+              <fieldset disabled={fieldsDisabled} className="space-y-3.5">
                 <legend className="text-sm font-semibold text-slate-900">
                   Main Router
                 </legend>
@@ -523,7 +727,7 @@ export default function App() {
                     />
                     <button
                       type="button"
-                      disabled={formDisabled}
+                      disabled={fieldsDisabled}
                       onClick={() => setShowStaPass((prev) => !prev)}
                       aria-label={showStaPass ? 'Hide router password' : 'Show router password'}
                       className="absolute right-1 top-1/2 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-md text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 disabled:cursor-not-allowed disabled:text-slate-400"
@@ -544,7 +748,7 @@ export default function App() {
               <hr className="border-slate-100" />
 
               {/* Extender Hotspot */}
-              <fieldset disabled={formDisabled} className="space-y-3.5">
+              <fieldset disabled={fieldsDisabled} className="space-y-3.5">
                 <legend className="text-sm font-semibold text-slate-900">
                   Extender Hotspot
                 </legend>
@@ -613,7 +817,7 @@ export default function App() {
                     />
                     <button
                       type="button"
-                      disabled={formDisabled}
+                      disabled={fieldsDisabled}
                       onClick={() => setShowApPass((prev) => !prev)}
                       aria-label={showApPass ? 'Hide extender password' : 'Show extender password'}
                       className="absolute right-1 top-1/2 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-md text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 disabled:cursor-not-allowed disabled:text-slate-400"
@@ -635,7 +839,7 @@ export default function App() {
 
               <button
                 type="submit"
-                disabled={formDisabled}
+                disabled={saveButtonDisabled}
                 className="inline-flex h-11 w-full items-center justify-center gap-2 rounded-lg bg-[#2563EB] px-5 text-sm font-semibold text-white transition-colors hover:bg-[#1D4ED8] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-600"
               >
                 {isSaving ? (

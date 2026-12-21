@@ -4,6 +4,14 @@ export const BLE_CONTRACT = {
   writeCharUuid: 'beb5483e-36e1-4688-b7f5-ea07361b26a8',
 } as const;
 
+export const BLE_WRITE_LIMITS = {
+  maxSingleWriteBytes: 180,
+  largePayloadChunkBytes: 120,
+  fallbackChunkBytes: 20,
+  interChunkDelayMs: 40,
+  timeoutMs: 10_000,
+} as const;
+
 export type ConnectionState = 'disconnected' | 'connecting' | 'connected';
 
 export interface ProvisioningConfig {
@@ -51,6 +59,13 @@ interface WebBluetoothApi {
     filters: Array<{ namePrefix: string }>;
     optionalServices: string[];
   }) => Promise<BleDeviceLike>;
+}
+
+export class BleTimeoutError extends Error {
+  constructor(message = 'Timed out while sending Wi-Fi settings (10s).') {
+    super(message);
+    this.name = 'BleTimeoutError';
+  }
 }
 
 export function getWebBluetooth(): WebBluetoothApi | null {
@@ -121,32 +136,173 @@ export function encodeProvisioningPayload(
   return copy;
 }
 
-export async function writeProvisioningPayload(
+function toArrayBufferSlice(
+  bytes: Uint8Array<ArrayBuffer>,
+  start: number,
+  end: number
+): Uint8Array<ArrayBuffer> {
+  const slice = bytes.subarray(start, end);
+  const buffer = new ArrayBuffer(slice.byteLength);
+  const copy = new Uint8Array(buffer);
+  copy.set(slice);
+  return copy;
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
+}
+
+function withTimeout<T>(
+  promise: Promise<T>,
+  remainingMs: number,
+  timeoutMessage?: string
+): Promise<T> {
+  if (remainingMs <= 0) {
+    return Promise.reject(new BleTimeoutError(timeoutMessage));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      reject(new BleTimeoutError(timeoutMessage));
+    }, remainingMs);
+
+    promise.then(
+      (value) => {
+        window.clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        window.clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
+async function writeSinglePacket(
   characteristic: BleCharacteristicLike,
-  bytes: Uint8Array<ArrayBuffer>
+  packet: Uint8Array<ArrayBuffer>,
+  deadline: number
 ): Promise<void> {
-  if (
-    !characteristic.properties.write &&
+  const hasWithoutResponse =
     characteristic.properties.writeWithoutResponse &&
-    typeof characteristic.writeValueWithoutResponse === 'function'
-  ) {
-    await characteristic.writeValueWithoutResponse(bytes);
-    return;
+    typeof characteristic.writeValueWithoutResponse === 'function';
+
+  // Prefer writeValueWithoutResponse when supported, else writeValue with fallback
+  const tryWithoutResponse = async () => {
+    if (typeof characteristic.writeValueWithoutResponse !== 'function') {
+      throw new Error('writeValueWithoutResponse is not available.');
+    }
+    await withTimeout(
+      characteristic.writeValueWithoutResponse(packet),
+      deadline - Date.now()
+    );
+  };
+
+  const tryWriteValue = async () => {
+    await withTimeout(characteristic.writeValue(packet), deadline - Date.now());
+  };
+
+  if (hasWithoutResponse) {
+    try {
+      await tryWithoutResponse();
+      return;
+    } catch (primaryErr) {
+      if (primaryErr instanceof BleTimeoutError) throw primaryErr;
+      if (characteristic.properties.write) {
+        await tryWriteValue();
+        return;
+      }
+      throw primaryErr;
+    }
   }
 
   try {
-    await characteristic.writeValue(bytes);
+    await tryWriteValue();
   } catch (primaryErr) {
+    if (primaryErr instanceof BleTimeoutError) throw primaryErr;
     if (typeof characteristic.writeValueWithoutResponse === 'function') {
-      await characteristic.writeValueWithoutResponse(bytes);
+      await tryWithoutResponse();
       return;
     }
     throw primaryErr;
   }
 }
 
+async function writeInChunks(
+  characteristic: BleCharacteristicLike,
+  bytes: Uint8Array<ArrayBuffer>,
+  chunkSize: number,
+  deadline: number,
+  isStillConnected: () => boolean
+): Promise<void> {
+  for (let offset = 0; offset < bytes.byteLength; offset += chunkSize) {
+    if (Date.now() >= deadline) {
+      throw new BleTimeoutError();
+    }
+    if (!isStillConnected()) {
+      throw new DOMException(
+        'Device disconnected while sending settings.',
+        'NetworkError'
+      );
+    }
+
+    const end = Math.min(offset + chunkSize, bytes.byteLength);
+    const chunk = toArrayBufferSlice(bytes, offset, end);
+    await writeSinglePacket(characteristic, chunk, deadline);
+
+    if (end < bytes.byteLength) {
+      await delay(BLE_WRITE_LIMITS.interChunkDelayMs);
+    }
+  }
+}
+
+export async function writeProvisioningPayload(
+  characteristic: BleCharacteristicLike,
+  bytes: Uint8Array<ArrayBuffer>,
+  isStillConnected: () => boolean
+): Promise<void> {
+  const deadline = Date.now() + BLE_WRITE_LIMITS.timeoutMs;
+
+  if (!isStillConnected()) {
+    throw new DOMException('Device is disconnected.', 'InvalidStateError');
+  }
+
+  // Payloads larger than 180 bytes are always sent sequentially in chunks
+  if (bytes.byteLength > BLE_WRITE_LIMITS.maxSingleWriteBytes) {
+    await writeInChunks(
+      characteristic,
+      bytes,
+      BLE_WRITE_LIMITS.largePayloadChunkBytes,
+      deadline,
+      isStillConnected
+    );
+    return;
+  }
+
+  try {
+    await writeSinglePacket(characteristic, bytes, deadline);
+  } catch (err) {
+    if (err instanceof BleTimeoutError) {
+      throw err;
+    }
+    // If still connected after a single-write GATT failure (e.g. small MTU), retry chunked
+    if (isStillConnected() && Date.now() < deadline) {
+      await writeInChunks(
+        characteristic,
+        bytes,
+        BLE_WRITE_LIMITS.fallbackChunkBytes,
+        deadline,
+        isStillConnected
+      );
+      return;
+    }
+    throw err;
+  }
+}
+
 export interface FormattedBleError {
   cancelled: boolean;
+  disconnected: boolean;
   message: string;
 }
 
@@ -154,11 +310,21 @@ export function formatBleError(
   error: unknown,
   context: 'connect' | 'write'
 ): FormattedBleError {
+  if (error instanceof BleTimeoutError) {
+    return {
+      cancelled: false,
+      disconnected: false,
+      message:
+        'Sending timed out after 10 seconds. Keep the extender nearby and try again.',
+    };
+  }
+
   if (error instanceof DOMException) {
     switch (error.name) {
       case 'NotFoundError':
         return {
           cancelled: context === 'connect',
+          disconnected: false,
           message:
             context === 'connect'
               ? 'Scan cancelled.'
@@ -167,41 +333,57 @@ export function formatBleError(
       case 'SecurityError':
         return {
           cancelled: false,
+          disconnected: false,
           message:
             'Bluetooth is blocked here. Open this app directly in Chrome or Edge over HTTPS.',
         };
       case 'NotSupportedError':
         return {
           cancelled: false,
+          disconnected: false,
           message: 'Bluetooth operation is not supported by this browser or device.',
         };
       case 'NetworkError':
         return {
           cancelled: false,
+          disconnected: true,
           message:
             context === 'connect'
               ? 'Could not connect. Keep the extender powered on nearby and try again.'
-              : 'Connection dropped while saving. Reconnect and try again.',
+              : 'Connection dropped before settings finished saving. Your inputs are kept — reconnect and retry.',
         };
       case 'InvalidStateError':
         return {
           cancelled: false,
-          message: 'Device disconnected. Click Connect Device to pair again.',
+          disconnected: true,
+          message:
+            'Device disconnected before settings were sent. Your inputs are kept — reconnect and retry.',
         };
       default:
         return {
           cancelled: false,
+          disconnected: false,
           message: error.message || `Bluetooth error (${error.name}).`,
         };
     }
   }
 
   if (error instanceof Error && error.message) {
-    return { cancelled: false, message: error.message };
+    const lower = error.message.toLowerCase();
+    const isDisconnect =
+      lower.includes('disconnect') || lower.includes('gatt server');
+    return {
+      cancelled: false,
+      disconnected: isDisconnect,
+      message: isDisconnect
+        ? 'Connection dropped before settings finished saving. Your inputs are kept — reconnect and retry.'
+        : error.message,
+    };
   }
 
   return {
     cancelled: false,
+    disconnected: false,
     message: 'An unexpected Bluetooth error occurred.',
   };
 }
