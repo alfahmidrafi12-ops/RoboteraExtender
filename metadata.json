@@ -1,0 +1,6 @@
+{
+  "name": "Robotera Wi-Fi Extender Setup",
+  "description": "Provision an ESP32 Wi-Fi Extender over Web Bluetooth with main router and hotspot credentials.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
