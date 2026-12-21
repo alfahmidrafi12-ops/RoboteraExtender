@@ -136,6 +136,14 @@ export function encodeProvisioningPayload(
   return copy;
 }
 
+export function encodeForgetCommand(): Uint8Array<ArrayBuffer> {
+  const encoded = new TextEncoder().encode(JSON.stringify({ cmd: 'forget' }));
+  const buffer = new ArrayBuffer(encoded.byteLength);
+  const copy = new Uint8Array(buffer);
+  copy.set(encoded);
+  return copy;
+}
+
 function toArrayBufferSlice(
   bytes: Uint8Array<ArrayBuffer>,
   start: number,
@@ -297,6 +305,57 @@ export async function writeProvisioningPayload(
       return;
     }
     throw err;
+  }
+}
+
+export async function writeForgetCommand(
+  characteristic: BleCharacteristicLike,
+  isStillConnected: () => boolean
+): Promise<void> {
+  const deadline = Date.now() + BLE_WRITE_LIMITS.timeoutMs;
+
+  if (!isStillConnected()) {
+    throw new DOMException('Device is disconnected.', 'InvalidStateError');
+  }
+
+  const bytes = encodeForgetCommand();
+
+  // Send {"cmd":"forget"} via writeValue(), falling back to writeValueWithoutResponse()
+  if (
+    !characteristic.properties.write &&
+    characteristic.properties.writeWithoutResponse &&
+    typeof characteristic.writeValueWithoutResponse === 'function'
+  ) {
+    await withTimeout(
+      characteristic.writeValueWithoutResponse(bytes),
+      deadline - Date.now(),
+      'Timed out while resetting the device (10s).'
+    );
+    return;
+  }
+
+  try {
+    await withTimeout(
+      characteristic.writeValue(bytes),
+      deadline - Date.now(),
+      'Timed out while resetting the device (10s).'
+    );
+  } catch (primaryErr) {
+    if (primaryErr instanceof BleTimeoutError) {
+      throw primaryErr;
+    }
+    if (
+      isStillConnected() &&
+      typeof characteristic.writeValueWithoutResponse === 'function'
+    ) {
+      await withTimeout(
+        characteristic.writeValueWithoutResponse(bytes),
+        deadline - Date.now(),
+        'Timed out while resetting the device (10s).'
+      );
+      return;
+    }
+    throw primaryErr;
   }
 }
 

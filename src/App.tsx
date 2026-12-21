@@ -17,6 +17,7 @@ import {
   Power,
   RefreshCw,
   Router,
+  Trash2,
   Wifi,
 } from 'lucide-react';
 import {
@@ -26,6 +27,7 @@ import {
   getBluetoothUnavailableReason,
   getWebBluetooth,
   validateProvisioningConfig,
+  writeForgetCommand,
   writeProvisioningPayload,
   type BleCharacteristicLike,
   type BleDeviceLike,
@@ -89,6 +91,8 @@ export default function App() {
   const [showStaPass, setShowStaPass] = useState(false);
   const [showApPass, setShowApPass] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
+  const [isForgetting, setIsForgetting] = useState(false);
+  const [confirmForget, setConfirmForget] = useState(false);
   const [canRetrySave, setCanRetrySave] = useState(false);
   const [feedback, setFeedback] = useState<StatusFeedback | null>(null);
   const [imageFailed, setImageFailed] = useState(false);
@@ -100,10 +104,13 @@ export default function App() {
   const characteristicRef = useRef<BleCharacteristicLike | null>(null);
   const disconnectHandlerRef = useRef<(() => void) | null>(null);
   const writeSucceededRef = useRef(false);
+  const forgetSucceededRef = useRef(false);
   const isSavingRef = useRef(false);
+  const isForgettingRef = useRef(false);
   const manualDisconnectRef = useRef(false);
   const writeAttemptIdRef = useRef(0);
   const savingToastIdRef = useRef<number | null>(null);
+  const forgettingToastIdRef = useRef<number | null>(null);
 
   const dismissToast = useCallback((id: number) => {
     const timer = toastTimersRef.current.get(id);
@@ -161,16 +168,46 @@ export default function App() {
 
       const onDisconnected = () => {
         const hadSucceeded = writeSucceededRef.current;
+        const hadForgotten = forgetSucceededRef.current;
+        const wasForgetting = isForgettingRef.current;
         const wasSaving = isSavingRef.current;
         const wasManual = manualDisconnectRef.current;
 
         writeSucceededRef.current = false;
+        forgetSucceededRef.current = false;
         isSavingRef.current = false;
+        isForgettingRef.current = false;
         manualDisconnectRef.current = false;
         characteristicRef.current = null;
 
         setConnectionState('disconnected');
         setIsSaving(false);
+        setIsForgetting(false);
+        setConfirmForget(false);
+
+        if (hadForgotten || wasForgetting) {
+          // Graceful reboot disconnect after sending {"cmd":"forget"}
+          if (forgettingToastIdRef.current !== null) {
+            dismissToast(forgettingToastIdRef.current);
+            forgettingToastIdRef.current = null;
+          }
+          setDeviceName(null);
+          setConfig(INITIAL_CONFIG);
+          setErrors({});
+          setCanRetrySave(false);
+          setFeedback({
+            tone: 'success',
+            message: 'Device forgotten. Restarting into setup mode...',
+          });
+          if (wasForgetting) {
+            pushToast(
+              'success',
+              'Device forgotten. Restarting into setup mode...',
+              6000
+            );
+          }
+          return;
+        }
 
         if (hadSucceeded) {
           // Expected reboot after the BLE write finished cleanly
@@ -436,8 +473,12 @@ export default function App() {
 
   const handleDisconnect = useCallback(() => {
     writeSucceededRef.current = false;
+    forgetSucceededRef.current = false;
     isSavingRef.current = false;
+    isForgettingRef.current = false;
     setIsSaving(false);
+    setIsForgetting(false);
+    setConfirmForget(false);
     setCanRetrySave(false);
     writeAttemptIdRef.current++;
 
@@ -451,6 +492,103 @@ export default function App() {
       setFeedback({ tone: 'info', message: 'Disconnected.' });
     }
   }, [detachDisconnectListener]);
+
+  const handleForgetDevice = useCallback(async () => {
+    if (isSavingRef.current || isForgettingRef.current) return;
+
+    const characteristic = characteristicRef.current;
+    if (!characteristic || !deviceRef.current?.gatt?.connected) {
+      setConfirmForget(false);
+      setConnectionState('disconnected');
+      setFeedback({
+        tone: 'error',
+        message: 'Device is disconnected. Reconnect before resetting.',
+      });
+      return;
+    }
+
+    setConfirmForget(false);
+    writeSucceededRef.current = false;
+    forgetSucceededRef.current = false;
+    isForgettingRef.current = true;
+    setIsForgetting(true);
+    setCanRetrySave(false);
+    setFeedback({ tone: 'loading', message: 'Erasing saved Wi-Fi...' });
+    const toastId = pushToast('loading', 'Erasing saved Wi-Fi...', 0);
+    forgettingToastIdRef.current = toastId;
+
+    try {
+      await writeForgetCommand(characteristic, () =>
+        Boolean(deviceRef.current?.gatt?.connected)
+      );
+
+      // Guard if onDisconnected already handled the reboot transition gracefully
+      if (!isForgettingRef.current) {
+        return;
+      }
+
+      forgetSucceededRef.current = true;
+      isForgettingRef.current = false;
+      forgettingToastIdRef.current = null;
+      setIsForgetting(false);
+      dismissToast(toastId);
+
+      // Clear local state and reset connection to Disconnected as the ESP32 reboots
+      setConfig(INITIAL_CONFIG);
+      setErrors({});
+      setDeviceName(null);
+      setConnectionState('disconnected');
+      setFeedback({
+        tone: 'success',
+        message: 'Device forgotten. Restarting into setup mode...',
+      });
+      pushToast(
+        'success',
+        'Device forgotten. Restarting into setup mode...',
+        6000
+      );
+
+      if (deviceRef.current?.gatt?.connected) {
+        manualDisconnectRef.current = false;
+        deviceRef.current.gatt.disconnect();
+      } else {
+        characteristicRef.current = null;
+      }
+    } catch (error) {
+      // If disconnect handler already transitioned us to graceful reboot success, do not show an error
+      if (!isForgettingRef.current) {
+        return;
+      }
+
+      isForgettingRef.current = false;
+      forgettingToastIdRef.current = null;
+      setIsForgetting(false);
+      dismissToast(toastId);
+
+      const formatted = formatBleError(error, 'write');
+      if (formatted.disconnected || !deviceRef.current?.gatt?.connected) {
+        // ESP32 rebooted immediately on receiving {"cmd":"forget"} before ACK
+        characteristicRef.current = null;
+        setDeviceName(null);
+        setConfig(INITIAL_CONFIG);
+        setErrors({});
+        setConnectionState('disconnected');
+        setFeedback({
+          tone: 'success',
+          message: 'Device forgotten. Restarting into setup mode...',
+        });
+        pushToast(
+          'success',
+          'Device forgotten. Restarting into setup mode...',
+          6000
+        );
+        return;
+      }
+
+      setFeedback({ tone: 'error', message: formatted.message });
+      pushToast('error', formatted.message, 5500);
+    }
+  }, [dismissToast, pushToast]);
 
   const handleFieldChange = useCallback(
     (field: keyof ProvisioningConfig, value: string) => {
@@ -503,9 +641,10 @@ export default function App() {
 
   const badge = BADGE_STYLES[connectionState];
   const isConnected = connectionState === 'connected';
-  // Keep inputs readable and editable during retry state too; lock only when never connected or actively saving
-  const fieldsDisabled = (!isConnected && !canRetrySave) || isSaving;
-  const saveButtonDisabled = (!isConnected && !canRetrySave) || isSaving;
+  const isBusy = isSaving || isForgetting;
+  // Keep inputs readable and editable during retry state too; lock only when never connected or actively busy
+  const fieldsDisabled = (!isConnected && !canRetrySave) || isBusy;
+  const saveButtonDisabled = (!isConnected && !canRetrySave) || isBusy;
   const apPassLength = config.ap_pass.length;
 
   return (
@@ -851,6 +990,70 @@ export default function App() {
                   <span>Save &amp; Restart Device</span>
                 )}
               </button>
+
+              {/* Secondary/danger Forget Device (Factory Reset) action when connected */}
+              {isConnected && (
+                <div className="pt-1">
+                  {!confirmForget ? (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmForget(true)}
+                      disabled={isBusy}
+                      className="inline-flex h-10 w-full items-center justify-center gap-2 rounded-lg border border-rose-200 bg-white px-4 text-sm font-medium text-rose-700 transition-colors hover:bg-rose-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      {isForgetting ? (
+                        <>
+                          <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                          <span>Erasing saved Wi-Fi...</span>
+                        </>
+                      ) : (
+                        <>
+                          <Trash2 className="h-4 w-4" aria-hidden="true" />
+                          <span>Forget Device</span>
+                        </>
+                      )}
+                    </button>
+                  ) : (
+                    <div
+                      role="alertdialog"
+                      aria-labelledby="forget-confirm-title"
+                      className="space-y-3 rounded-xl border border-rose-200 bg-rose-50/80 p-4"
+                    >
+                      <div className="space-y-1">
+                        <p
+                          id="forget-confirm-title"
+                          className="text-sm font-semibold text-rose-950"
+                        >
+                          Erase saved Wi-Fi and reset?
+                        </p>
+                        <p className="text-xs leading-relaxed text-rose-900">
+                          All saved Wi-Fi credentials will be erased from this
+                          extender and it will restart into setup mode.
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void handleForgetDevice()}
+                          disabled={isBusy}
+                          className="inline-flex h-9 items-center justify-center gap-1.5 rounded-lg bg-rose-600 px-3.5 text-xs font-semibold text-white transition-colors hover:bg-rose-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 disabled:opacity-50 whitespace-nowrap"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Confirm Reset</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmForget(false)}
+                          disabled={isBusy}
+                          className="inline-flex h-9 items-center justify-center rounded-lg border border-slate-200 bg-white px-3.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 disabled:opacity-50 whitespace-nowrap"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
             </form>
           </div>
         </div>
