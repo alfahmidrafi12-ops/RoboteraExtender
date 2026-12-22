@@ -5,7 +5,7 @@
   --font-sans: "DM Sans", ui-sans-serif, system-ui, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 
-  --color-canvas: #F6F8FB;
+  --color-canvas: #F4F6F9;
   --color-surface: #FFFFFF;
   --color-surface-subtle: #F1F5F9;
   --color-border-subtle: #E2E8F0;
@@ -14,10 +14,14 @@
 
 @layer base {
   html {
-    background-color: #F6F8FB;
+    background-color: #F4F6F9;
     color: #0F172A;
     font-family: var(--font-sans);
     color-scheme: light;
+  }
+
+  body {
+    background-color: #F4F6F9;
   }
 
   h1, h2, h3, h4 {
@@ -31,7 +35,7 @@
   }
 }
 
-/* Subtle custom scrollbar for activity feed */
+/* Subtle custom scrollbar for scanned Wi-Fi list */
 .log-scroll::-webkit-scrollbar {
   width: 6px;
 }
@@ -57,12 +61,28 @@
   }
 }
 
+@keyframes panel-reveal {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
 .animate-toast-enter {
   animation: toast-enter 180ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
+.animate-panel-reveal {
+  animation: panel-reveal 180ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .animate-toast-enter {
+  .animate-toast-enter,
+  .animate-panel-reveal {
     animation: none;
   }
 }

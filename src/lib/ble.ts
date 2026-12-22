@@ -2,6 +2,7 @@ export const BLE_CONTRACT = {
   namePrefix: 'Robotera_Extender',
   serviceUuid: '4fafc201-1fb5-459e-8fcc-c5c9c331914b',
   writeCharUuid: 'beb5483e-36e1-4688-b7f5-ea07361b26a8',
+  notifyCharUuid: 'beb5483e-36e1-4688-b7f5-ea07361b26a9',
 } as const;
 
 export const BLE_WRITE_LIMITS = {
@@ -32,9 +33,21 @@ export interface BleCharacteristicLike {
   properties: {
     write: boolean;
     writeWithoutResponse: boolean;
+    notify?: boolean;
   };
+  value?: DataView | null;
   writeValue: (value: BufferSource) => Promise<void>;
   writeValueWithoutResponse?: (value: BufferSource) => Promise<void>;
+  startNotifications?: () => Promise<BleCharacteristicLike>;
+  stopNotifications?: () => Promise<BleCharacteristicLike>;
+  addEventListener?: (
+    type: string,
+    listener: (event: Event) => void
+  ) => void;
+  removeEventListener?: (
+    type: string,
+    listener: (event: Event) => void
+  ) => void;
 }
 
 export interface BleServiceLike {
@@ -142,6 +155,78 @@ export function encodeForgetCommand(): Uint8Array<ArrayBuffer> {
   const copy = new Uint8Array(buffer);
   copy.set(encoded);
   return copy;
+}
+
+export function encodeScanCommand(): Uint8Array<ArrayBuffer> {
+  const encoded = new TextEncoder().encode(JSON.stringify({ cmd: 'scan' }));
+  const buffer = new ArrayBuffer(encoded.byteLength);
+  const copy = new Uint8Array(buffer);
+  copy.set(encoded);
+  return copy;
+}
+
+export type SignalStrengthLabel = 'Strong' | 'Fair' | 'Weak';
+
+export interface ScannedNetwork {
+  ssid: string;
+  rssi: number;
+  label: SignalStrengthLabel;
+}
+
+export function getSignalLabel(rssi: number): SignalStrengthLabel {
+  if (rssi >= -60) return 'Strong';
+  if (rssi >= -75) return 'Fair';
+  return 'Weak';
+}
+
+export type DeviceReply =
+  | { type: 'network'; network: ScannedNetwork }
+  | { type: 'scan_done' }
+  | { type: 'ok_saved' }
+  | { type: 'ok_forgotten' }
+  | { type: 'err_pass_short' }
+  | { type: 'err_bad_json' }
+  | { type: 'unknown'; raw: string };
+
+export function parseDeviceReply(rawMessage: string): DeviceReply {
+  const message = rawMessage.trim();
+  if (!message) {
+    return { type: 'unknown', raw: '' };
+  }
+
+  if (message.startsWith('NET:')) {
+    const rest = message.slice(4);
+    const sepIdx = rest.indexOf(':');
+    if (sepIdx > 0) {
+      const rssi = Number.parseInt(rest.slice(0, sepIdx), 10);
+      const ssid = rest.slice(sepIdx + 1);
+      if (Number.isFinite(rssi) && ssid.length > 0) {
+        return {
+          type: 'network',
+          network: {
+            ssid,
+            rssi,
+            label: getSignalLabel(rssi),
+          },
+        };
+      }
+    }
+  }
+
+  switch (message) {
+    case 'SCAN_DONE':
+      return { type: 'scan_done' };
+    case 'OK_SAVED':
+      return { type: 'ok_saved' };
+    case 'OK_FORGOTTEN':
+      return { type: 'ok_forgotten' };
+    case 'ERR_PASS_SHORT':
+      return { type: 'err_pass_short' };
+    case 'ERR_BAD_JSON':
+      return { type: 'err_bad_json' };
+    default:
+      return { type: 'unknown', raw: message };
+  }
 }
 
 function toArrayBufferSlice(
@@ -352,6 +437,70 @@ export async function writeForgetCommand(
         characteristic.writeValueWithoutResponse(bytes),
         deadline - Date.now(),
         'Timed out while resetting the device (10s).'
+      );
+      return;
+    }
+    throw primaryErr;
+  }
+}
+
+export async function writeScanCommand(
+  characteristic: BleCharacteristicLike,
+  isStillConnected: () => boolean
+): Promise<void> {
+  const deadline = Date.now() + BLE_WRITE_LIMITS.timeoutMs;
+
+  if (!isStillConnected()) {
+    throw new DOMException('Device is disconnected.', 'InvalidStateError');
+  }
+
+  const bytes = encodeScanCommand();
+
+  if (
+    characteristic.properties.writeWithoutResponse &&
+    typeof characteristic.writeValueWithoutResponse === 'function'
+  ) {
+    try {
+      await withTimeout(
+        characteristic.writeValueWithoutResponse(bytes),
+        deadline - Date.now(),
+        'Timed out while starting Wi-Fi scan (10s).'
+      );
+      return;
+    } catch (primaryErr) {
+      if (primaryErr instanceof BleTimeoutError) {
+        throw primaryErr;
+      }
+      if (characteristic.properties.write) {
+        await withTimeout(
+          characteristic.writeValue(bytes),
+          deadline - Date.now(),
+          'Timed out while starting Wi-Fi scan (10s).'
+        );
+        return;
+      }
+      throw primaryErr;
+    }
+  }
+
+  try {
+    await withTimeout(
+      characteristic.writeValue(bytes),
+      deadline - Date.now(),
+      'Timed out while starting Wi-Fi scan (10s).'
+    );
+  } catch (primaryErr) {
+    if (primaryErr instanceof BleTimeoutError) {
+      throw primaryErr;
+    }
+    if (
+      isStillConnected() &&
+      typeof characteristic.writeValueWithoutResponse === 'function'
+    ) {
+      await withTimeout(
+        characteristic.writeValueWithoutResponse(bytes),
+        deadline - Date.now(),
+        'Timed out while starting Wi-Fi scan (10s).'
       );
       return;
     }

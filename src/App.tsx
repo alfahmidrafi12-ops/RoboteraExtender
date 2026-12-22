@@ -9,6 +9,7 @@ import {
   Bluetooth,
   BluetoothConnected,
   BluetoothOff,
+  Check,
   CheckCircle2,
   Eye,
   EyeOff,
@@ -16,7 +17,7 @@ import {
   Loader2,
   Power,
   RefreshCw,
-  Router,
+  Search,
   Trash2,
   Wifi,
 } from 'lucide-react';
@@ -26,19 +27,23 @@ import {
   formatBleError,
   getBluetoothUnavailableReason,
   getWebBluetooth,
+  parseDeviceReply,
   validateProvisioningConfig,
   writeForgetCommand,
   writeProvisioningPayload,
+  writeScanCommand,
   type BleCharacteristicLike,
   type BleDeviceLike,
   type ConnectionState,
   type ProvisioningConfig,
+  type ScannedNetwork,
+  type SignalStrengthLabel,
   type ValidationErrors,
 } from './lib/ble';
 import { ToastStack, type ToastItem, type ToastKind } from './components/ToastStack';
 
 const PRODUCT_IMAGE_URL =
-  '/src/assets/images/robotera_extender_product_1797863789321.jpg';
+  '/src/assets/images/robotera_extender_hero_1797909805958.jpg';
 
 const INITIAL_CONFIG: ProvisioningConfig = {
   sta_ssid: '',
@@ -54,33 +59,63 @@ interface StatusFeedback {
   message: string;
 }
 
-const BADGE_STYLES: Record<
+const STATUS_META: Record<
   ConnectionState,
-  { label: string; classes: string; iconClass: string }
+  { label: string; textClass: string; iconClass: string }
 > = {
   disconnected: {
     label: 'Disconnected',
-    classes: 'border-slate-200 bg-slate-100 text-slate-700',
-    iconClass: 'text-slate-500',
+    textClass: 'text-slate-600',
+    iconClass: 'text-slate-400',
   },
   connecting: {
-    label: 'Connecting',
-    classes: 'border-amber-200 bg-amber-50 text-amber-800',
+    label: 'Connecting...',
+    textClass: 'text-amber-700',
     iconClass: 'text-amber-600',
   },
   connected: {
     label: 'Connected',
-    classes: 'border-emerald-200 bg-emerald-50 text-emerald-800',
+    textClass: 'text-emerald-700',
     iconClass: 'text-emerald-600',
   },
 };
 
 const FEEDBACK_STYLES: Record<StatusTone, string> = {
   info: 'border-slate-200 bg-slate-50 text-slate-700',
-  loading: 'border-amber-200 bg-amber-50 text-amber-900',
-  success: 'border-emerald-200 bg-emerald-50 text-emerald-900',
-  error: 'border-rose-200 bg-rose-50 text-rose-900',
+  loading: 'border-amber-200/90 bg-amber-50/80 text-amber-900',
+  success: 'border-emerald-200/90 bg-emerald-50/80 text-emerald-900',
+  error: 'border-rose-200/90 bg-rose-50/80 text-rose-900',
 };
+
+const SIGNAL_LABEL_STYLES: Record<SignalStrengthLabel, string> = {
+  Strong: 'text-emerald-700',
+  Fair: 'text-amber-700',
+  Weak: 'text-slate-500',
+};
+
+function SignalBars({ label }: { label: SignalStrengthLabel }) {
+  const activeBars = label === 'Strong' ? 3 : label === 'Fair' ? 2 : 1;
+  const barColor =
+    label === 'Strong'
+      ? 'bg-emerald-600'
+      : label === 'Fair'
+      ? 'bg-amber-500'
+      : 'bg-slate-400';
+
+  return (
+    <span className="inline-flex h-3.5 items-end gap-[2px]" aria-hidden="true">
+      <span
+        className={`h-1.5 w-[3px] rounded-xs ${activeBars >= 1 ? barColor : 'bg-slate-200'}`}
+      />
+      <span
+        className={`h-2.5 w-[3px] rounded-xs ${activeBars >= 2 ? barColor : 'bg-slate-200'}`}
+      />
+      <span
+        className={`h-3.5 w-[3px] rounded-xs ${activeBars >= 3 ? barColor : 'bg-slate-200'}`}
+      />
+    </span>
+  );
+}
 
 export default function App() {
   const [connectionState, setConnectionState] =
@@ -92,6 +127,9 @@ export default function App() {
   const [showApPass, setShowApPass] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [isForgetting, setIsForgetting] = useState(false);
+  const [isScanning, setIsScanning] = useState(false);
+  const [hasScanned, setHasScanned] = useState(false);
+  const [networks, setNetworks] = useState<ScannedNetwork[]>([]);
   const [confirmForget, setConfirmForget] = useState(false);
   const [canRetrySave, setCanRetrySave] = useState(false);
   const [feedback, setFeedback] = useState<StatusFeedback | null>(null);
@@ -102,7 +140,12 @@ export default function App() {
   const toastTimersRef = useRef<Map<number, number>>(new Map());
   const deviceRef = useRef<BleDeviceLike | null>(null);
   const characteristicRef = useRef<BleCharacteristicLike | null>(null);
+  const notifyCharacteristicRef = useRef<BleCharacteristicLike | null>(null);
+  const notifyHandlerRef = useRef<((event: Event) => void) | null>(null);
   const disconnectHandlerRef = useRef<(() => void) | null>(null);
+  const staPassInputRef = useRef<HTMLInputElement | null>(null);
+  const scanTimeoutRef = useRef<number | null>(null);
+  const scannedMapRef = useRef<Map<string, ScannedNetwork>>(new Map());
   const writeSucceededRef = useRef(false);
   const forgetSucceededRef = useRef(false);
   const isSavingRef = useRef(false);
@@ -137,6 +180,26 @@ export default function App() {
     [dismissToast]
   );
 
+  const clearScanTimer = useCallback(() => {
+    if (scanTimeoutRef.current !== null) {
+      window.clearTimeout(scanTimeoutRef.current);
+      scanTimeoutRef.current = null;
+    }
+  }, []);
+
+  const detachNotificationListener = useCallback(
+    (characteristic: BleCharacteristicLike | null) => {
+      if (characteristic && notifyHandlerRef.current) {
+        characteristic.removeEventListener?.(
+          'characteristicvaluechanged',
+          notifyHandlerRef.current
+        );
+      }
+      notifyHandlerRef.current = null;
+    },
+    []
+  );
+
   const detachDisconnectListener = useCallback((device: BleDeviceLike | null) => {
     if (device && disconnectHandlerRef.current) {
       device.removeEventListener(
@@ -147,22 +210,146 @@ export default function App() {
     disconnectHandlerRef.current = null;
   }, []);
 
+  const syncNetworksFromMap = useCallback(() => {
+    const sorted = Array.from(scannedMapRef.current.values()).sort(
+      (a, b) => b.rssi - a.rssi
+    );
+    setNetworks(sorted);
+  }, []);
+
+  const handleDeviceNotification = useCallback(
+    (raw: string) => {
+      const reply = parseDeviceReply(raw);
+
+      switch (reply.type) {
+        case 'network': {
+          const existing = scannedMapRef.current.get(reply.network.ssid);
+          if (!existing || reply.network.rssi > existing.rssi) {
+            scannedMapRef.current.set(reply.network.ssid, reply.network);
+            syncNetworksFromMap();
+          }
+          break;
+        }
+        case 'scan_done': {
+          clearScanTimer();
+          setIsScanning(false);
+          setHasScanned(true);
+          syncNetworksFromMap();
+          const count = scannedMapRef.current.size;
+          setFeedback({
+            tone: count > 0 ? 'success' : 'info',
+            message:
+              count > 0
+                ? `Found ${count} Wi-Fi network${count === 1 ? '' : 's'}.`
+                : 'No Wi-Fi networks found.',
+          });
+          break;
+        }
+        case 'ok_saved': {
+          // Mark saved immediately so any ensuing disconnect is treated as normal
+          writeSucceededRef.current = true;
+          isSavingRef.current = false;
+          setIsSaving(false);
+          setCanRetrySave(false);
+          if (savingToastIdRef.current !== null) {
+            dismissToast(savingToastIdRef.current);
+            savingToastIdRef.current = null;
+          }
+          const msg = 'Saved! Now join the new hotspot.';
+          setFeedback({ tone: 'success', message: msg });
+          pushToast('success', msg, 6000);
+          break;
+        }
+        case 'ok_forgotten': {
+          forgetSucceededRef.current = true;
+          isForgettingRef.current = false;
+          setIsForgetting(false);
+          setConfirmForget(false);
+          if (forgettingToastIdRef.current !== null) {
+            dismissToast(forgettingToastIdRef.current);
+            forgettingToastIdRef.current = null;
+          }
+          setDeviceName(null);
+          setConfig(INITIAL_CONFIG);
+          setErrors({});
+          setNetworks([]);
+          setHasScanned(false);
+          setIsScanning(false);
+          scannedMapRef.current.clear();
+          clearScanTimer();
+          detachNotificationListener(notifyCharacteristicRef.current);
+          notifyCharacteristicRef.current = null;
+          characteristicRef.current = null;
+          setCanRetrySave(false);
+          setConnectionState('disconnected');
+          const msg = 'Device has been reset.';
+          setFeedback({ tone: 'success', message: msg });
+          pushToast('success', msg, 6000);
+          if (deviceRef.current?.gatt?.connected) {
+            manualDisconnectRef.current = false;
+            deviceRef.current.gatt.disconnect();
+          }
+          break;
+        }
+        case 'err_pass_short': {
+          writeAttemptIdRef.current++;
+          writeSucceededRef.current = false;
+          isSavingRef.current = false;
+          setIsSaving(false);
+          setCanRetrySave(false);
+          if (savingToastIdRef.current !== null) {
+            dismissToast(savingToastIdRef.current);
+            savingToastIdRef.current = null;
+          }
+          const msg = 'Password needs at least 8 characters.';
+          setErrors((prev) => ({ ...prev, ap_pass: msg }));
+          setFeedback({ tone: 'error', message: msg });
+          pushToast('error', msg, 5500);
+          break;
+        }
+        case 'err_bad_json': {
+          writeAttemptIdRef.current++;
+          writeSucceededRef.current = false;
+          isSavingRef.current = false;
+          setIsSaving(false);
+          setCanRetrySave(false);
+          if (savingToastIdRef.current !== null) {
+            dismissToast(savingToastIdRef.current);
+            savingToastIdRef.current = null;
+          }
+          const msg = 'Check the names and passwords and try again.';
+          setFeedback({ tone: 'error', message: msg });
+          pushToast('error', msg, 5500);
+          break;
+        }
+        default:
+          break;
+      }
+    },
+    [clearScanTimer, detachNotificationListener, dismissToast, pushToast, syncNetworksFromMap]
+  );
+
   useEffect(() => {
     const timers = toastTimersRef.current;
     return () => {
       timers.forEach((timerId) => window.clearTimeout(timerId));
       timers.clear();
+      clearScanTimer();
+      detachNotificationListener(notifyCharacteristicRef.current);
+      notifyCharacteristicRef.current = null;
       detachDisconnectListener(deviceRef.current);
       if (deviceRef.current?.gatt?.connected) {
         deviceRef.current.gatt.disconnect();
       }
     };
-  }, [detachDisconnectListener]);
+  }, [clearScanTimer, detachDisconnectListener, detachNotificationListener]);
 
   const attachDeviceAndConnect = useCallback(
     async (device: BleDeviceLike): Promise<BleCharacteristicLike> => {
       const resolvedName = device.name || BLE_CONTRACT.namePrefix;
 
+      detachNotificationListener(notifyCharacteristicRef.current);
+      notifyCharacteristicRef.current = null;
       detachDisconnectListener(deviceRef.current);
       deviceRef.current = device;
 
@@ -172,6 +359,10 @@ export default function App() {
         const wasForgetting = isForgettingRef.current;
         const wasSaving = isSavingRef.current;
         const wasManual = manualDisconnectRef.current;
+
+        clearScanTimer();
+        detachNotificationListener(notifyCharacteristicRef.current);
+        notifyCharacteristicRef.current = null;
 
         writeSucceededRef.current = false;
         forgetSucceededRef.current = false;
@@ -183,6 +374,7 @@ export default function App() {
         setConnectionState('disconnected');
         setIsSaving(false);
         setIsForgetting(false);
+        setIsScanning(false);
         setConfirmForget(false);
 
         if (hadForgotten || wasForgetting) {
@@ -194,27 +386,26 @@ export default function App() {
           setDeviceName(null);
           setConfig(INITIAL_CONFIG);
           setErrors({});
+          setNetworks([]);
+          setHasScanned(false);
+          scannedMapRef.current.clear();
           setCanRetrySave(false);
           setFeedback({
             tone: 'success',
-            message: 'Device forgotten. Restarting into setup mode...',
+            message: 'Device has been reset.',
           });
           if (wasForgetting) {
-            pushToast(
-              'success',
-              'Device forgotten. Restarting into setup mode...',
-              6000
-            );
+            pushToast('success', 'Device has been reset.', 6000);
           }
           return;
         }
 
         if (hadSucceeded) {
-          // Expected reboot after the BLE write finished cleanly
+          // Normal reboot disconnect after OK_SAVED / successful save
           setCanRetrySave(false);
           setFeedback({
             tone: 'success',
-            message: 'Saved! Device is restarting...',
+            message: 'Saved! Now join the new hotspot.',
           });
           return;
         }
@@ -259,12 +450,49 @@ export default function App() {
         BLE_CONTRACT.writeCharUuid
       );
 
+      // Start notifications on beb5483e-36e1-4688-b7f5-ea07361b26a9 to receive scan results and replies
+      try {
+        const notifyChar = await service.getCharacteristic(
+          BLE_CONTRACT.notifyCharUuid
+        );
+        if (
+          typeof notifyChar.startNotifications === 'function' &&
+          typeof notifyChar.addEventListener === 'function'
+        ) {
+          const decoder = new TextDecoder();
+          const onValueChanged = (event: Event) => {
+            const target = event.target as BleCharacteristicLike | null;
+            if (!target?.value) return;
+            const decoded = decoder.decode(target.value);
+            handleDeviceNotification(decoded);
+          };
+          notifyHandlerRef.current = onValueChanged;
+          notifyCharacteristicRef.current = notifyChar;
+          notifyChar.addEventListener(
+            'characteristicvaluechanged',
+            onValueChanged
+          );
+          await notifyChar.startNotifications();
+        }
+      } catch {
+        // Keep connection usable even if notify characteristic is unavailable on older firmware
+        detachNotificationListener(notifyCharacteristicRef.current);
+        notifyCharacteristicRef.current = null;
+      }
+
       characteristicRef.current = characteristic;
       setDeviceName(resolvedName);
       setConnectionState('connected');
       return characteristic;
     },
-    [detachDisconnectListener, dismissToast, pushToast]
+    [
+      clearScanTimer,
+      detachDisconnectListener,
+      detachNotificationListener,
+      dismissToast,
+      handleDeviceNotification,
+      pushToast,
+    ]
   );
 
   const performWrite = useCallback(
@@ -293,6 +521,11 @@ export default function App() {
           return false;
         }
 
+        // If OK_SAVED already arrived via notify, do not overwrite success message
+        if (writeSucceededRef.current) {
+          return true;
+        }
+
         writeSucceededRef.current = true;
         isSavingRef.current = false;
         savingToastIdRef.current = null;
@@ -302,11 +535,16 @@ export default function App() {
 
         setFeedback({
           tone: 'success',
-          message: 'Saved! Device is restarting...',
+          message: 'Saved! Now join the new hotspot.',
         });
-        pushToast('success', 'Saved! Device is restarting...', 6000);
+        pushToast('success', 'Saved! Now join the new hotspot.', 6000);
         return true;
       } catch (error) {
+        // If OK_SAVED already arrived before the disconnect exception, treat as success
+        if (writeSucceededRef.current) {
+          return true;
+        }
+
         if (writeAttemptIdRef.current !== attemptId) {
           return false;
         }
@@ -486,12 +724,16 @@ export default function App() {
       manualDisconnectRef.current = true;
       deviceRef.current.gatt.disconnect();
     } else {
+      clearScanTimer();
+      setIsScanning(false);
+      detachNotificationListener(notifyCharacteristicRef.current);
+      notifyCharacteristicRef.current = null;
       detachDisconnectListener(deviceRef.current);
       characteristicRef.current = null;
       setConnectionState('disconnected');
       setFeedback({ tone: 'info', message: 'Disconnected.' });
     }
-  }, [detachDisconnectListener]);
+  }, [clearScanTimer, detachDisconnectListener, detachNotificationListener]);
 
   const handleForgetDevice = useCallback(async () => {
     if (isSavingRef.current || isForgettingRef.current) return;
@@ -536,17 +778,18 @@ export default function App() {
       // Clear local state and reset connection to Disconnected as the ESP32 reboots
       setConfig(INITIAL_CONFIG);
       setErrors({});
+      setNetworks([]);
+      setHasScanned(false);
+      setIsScanning(false);
+      scannedMapRef.current.clear();
+      clearScanTimer();
       setDeviceName(null);
       setConnectionState('disconnected');
       setFeedback({
         tone: 'success',
-        message: 'Device forgotten. Restarting into setup mode...',
+        message: 'Device has been reset.',
       });
-      pushToast(
-        'success',
-        'Device forgotten. Restarting into setup mode...',
-        6000
-      );
+      pushToast('success', 'Device has been reset.', 6000);
 
       if (deviceRef.current?.gatt?.connected) {
         manualDisconnectRef.current = false;
@@ -555,8 +798,8 @@ export default function App() {
         characteristicRef.current = null;
       }
     } catch (error) {
-      // If disconnect handler already transitioned us to graceful reboot success, do not show an error
-      if (!isForgettingRef.current) {
+      // If disconnect handler or OK_FORGOTTEN already transitioned us to success, do not show an error
+      if (!isForgettingRef.current || forgetSucceededRef.current) {
         return;
       }
 
@@ -572,23 +815,88 @@ export default function App() {
         setDeviceName(null);
         setConfig(INITIAL_CONFIG);
         setErrors({});
+        setNetworks([]);
+        setHasScanned(false);
+        setIsScanning(false);
+        scannedMapRef.current.clear();
+        clearScanTimer();
         setConnectionState('disconnected');
         setFeedback({
           tone: 'success',
-          message: 'Device forgotten. Restarting into setup mode...',
+          message: 'Device has been reset.',
         });
-        pushToast(
-          'success',
-          'Device forgotten. Restarting into setup mode...',
-          6000
-        );
+        pushToast('success', 'Device has been reset.', 6000);
         return;
       }
 
       setFeedback({ tone: 'error', message: formatted.message });
       pushToast('error', formatted.message, 5500);
     }
-  }, [dismissToast, pushToast]);
+  }, [clearScanTimer, dismissToast, pushToast]);
+
+  const handleSearchWifi = useCallback(async () => {
+    if (isSavingRef.current || isForgettingRef.current || isScanning) return;
+
+    const characteristic = characteristicRef.current;
+    if (!characteristic || !deviceRef.current?.gatt?.connected) {
+      setConnectionState('disconnected');
+      setFeedback({
+        tone: 'error',
+        message: 'Connect your device first to search for Wi-Fi networks.',
+      });
+      return;
+    }
+
+    clearScanTimer();
+    scannedMapRef.current.clear();
+    setNetworks([]);
+    setHasScanned(true);
+    setIsScanning(true);
+    setFeedback({ tone: 'loading', message: 'Searching...' });
+
+    scanTimeoutRef.current = window.setTimeout(() => {
+      scanTimeoutRef.current = null;
+      setIsScanning(false);
+      const count = scannedMapRef.current.size;
+      setFeedback({
+        tone: count > 0 ? 'success' : 'info',
+        message:
+          count > 0
+            ? `Found ${count} Wi-Fi network${count === 1 ? '' : 's'}.`
+            : 'Search finished. No networks reported.',
+      });
+    }, 15_000);
+
+    try {
+      await writeScanCommand(characteristic, () =>
+        Boolean(deviceRef.current?.gatt?.connected)
+      );
+    } catch (error) {
+      clearScanTimer();
+      setIsScanning(false);
+      const formatted = formatBleError(error, 'write');
+      if (formatted.disconnected || !deviceRef.current?.gatt?.connected) {
+        characteristicRef.current = null;
+        setConnectionState('disconnected');
+      }
+      setFeedback({ tone: 'error', message: formatted.message });
+      pushToast('error', formatted.message, 5500);
+    }
+  }, [clearScanTimer, isScanning, pushToast]);
+
+  const handleSelectNetwork = useCallback((ssid: string) => {
+    setConfig((prev) => ({ ...prev, sta_ssid: ssid }));
+    setErrors((prev) => {
+      if (!prev.sta_ssid) return prev;
+      const next = { ...prev };
+      delete next.sta_ssid;
+      return next;
+    });
+    // Focus router password input smoothly after filling SSID
+    window.setTimeout(() => {
+      staPassInputRef.current?.focus();
+    }, 0);
+  }, []);
 
   const handleFieldChange = useCallback(
     (field: keyof ProvisioningConfig, value: string) => {
@@ -639,27 +947,65 @@ export default function App() {
     [canRetrySave, config, handleReconnectAndRetry, isSaving, performWrite]
   );
 
-  const badge = BADGE_STYLES[connectionState];
+  const statusMeta = STATUS_META[connectionState];
   const isConnected = connectionState === 'connected';
   const isBusy = isSaving || isForgetting;
   // Keep inputs readable and editable during retry state too; lock only when never connected or actively busy
   const fieldsDisabled = (!isConnected && !canRetrySave) || isBusy;
   const saveButtonDisabled = (!isConnected && !canRetrySave) || isBusy;
   const apPassLength = config.ap_pass.length;
+  const apPassProgress = Math.min(100, Math.round((apPassLength / 8) * 100));
+  const isSavedComplete =
+    feedback?.tone === 'success' && feedback.message.startsWith('Saved!');
+
+  const setupSteps = [
+    {
+      number: 1,
+      title: 'Pair over Bluetooth',
+      detail: isConnected
+        ? deviceName || BLE_CONTRACT.namePrefix
+        : 'Keep your extender powered on nearby',
+      done: isConnected || canRetrySave || isSavedComplete,
+    },
+    {
+      number: 2,
+      title: 'Choose your main router',
+      detail: config.sta_ssid.trim()
+        ? config.sta_ssid.trim()
+        : 'Search nearby Wi-Fi or enter SSID',
+      done: config.sta_ssid.trim().length > 0,
+    },
+    {
+      number: 3,
+      title: 'Set your new hotspot',
+      detail:
+        config.ap_ssid.trim() && apPassLength >= 8
+          ? config.ap_ssid.trim()
+          : 'Name and 8+ character password',
+      done: config.ap_ssid.trim().length > 0 && apPassLength >= 8,
+    },
+  ];
+
+  const inputBase =
+    'h-11 w-full rounded-xl border text-sm transition-all duration-150 focus:outline-none focus:ring-3 disabled:cursor-not-allowed disabled:border-slate-200 disabled:bg-slate-50/90 disabled:text-slate-500';
+  const inputNormal =
+    'border-slate-200 bg-slate-50/60 text-slate-900 placeholder-slate-400 hover:border-slate-300 focus:border-[#2563EB] focus:bg-white focus:ring-[#2563EB]/12';
+  const inputError =
+    'border-rose-400 bg-white text-slate-900 placeholder-slate-400 focus:border-rose-500 focus:ring-rose-500/15';
 
   return (
-    <div className="flex min-h-screen flex-col bg-[#F6F8FB] text-[#0F172A]">
-      {/* Header */}
-      <header className="border-b border-slate-200 bg-white">
-        <div className="mx-auto flex h-16 max-w-3xl items-center justify-between gap-4 px-4 sm:px-6">
+    <div className="flex min-h-screen flex-col bg-[#F4F6F9] text-[#0F172A]">
+      {/* Minimal single-row header */}
+      <header className="border-b border-slate-200/80 bg-white/90 backdrop-blur-sm">
+        <div className="mx-auto flex h-16 max-w-5xl items-center justify-between gap-8 px-5 sm:px-8">
           <div className="flex min-w-0 items-center gap-2.5">
-            <div
-              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#2563EB] text-white"
+            <span
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[#0F172A] text-white"
               aria-hidden="true"
             >
-              <Router className="h-4 w-4" />
-            </div>
-            <h1 className="truncate text-base font-semibold tracking-tight text-slate-900 sm:text-lg">
+              <Wifi className="h-4 w-4" />
+            </span>
+            <h1 className="truncate text-[15px] font-semibold tracking-tight text-slate-900 whitespace-nowrap sm:text-base">
               Robotera Wi-Fi Extender Setup
             </h1>
           </div>
@@ -667,52 +1013,63 @@ export default function App() {
           <div
             role="status"
             aria-live="polite"
-            className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium whitespace-nowrap ${badge.classes}`}
+            className={`inline-flex shrink-0 items-center gap-2 text-xs font-medium whitespace-nowrap ${statusMeta.textClass}`}
           >
             {connectionState === 'disconnected' && (
-              <BluetoothOff className={`h-3.5 w-3.5 ${badge.iconClass}`} aria-hidden="true" />
+              <BluetoothOff
+                className={`h-3.5 w-3.5 ${statusMeta.iconClass}`}
+                aria-hidden="true"
+              />
             )}
             {connectionState === 'connecting' && (
-              <Loader2 className={`h-3.5 w-3.5 animate-spin ${badge.iconClass}`} aria-hidden="true" />
+              <Loader2
+                className={`h-3.5 w-3.5 animate-spin ${statusMeta.iconClass}`}
+                aria-hidden="true"
+              />
             )}
             {connectionState === 'connected' && (
-              <BluetoothConnected className={`h-3.5 w-3.5 ${badge.iconClass}`} aria-hidden="true" />
+              <BluetoothConnected
+                className={`h-3.5 w-3.5 ${statusMeta.iconClass}`}
+                aria-hidden="true"
+              />
             )}
-            <span>{badge.label}</span>
+            <span>{statusMeta.label}</span>
           </div>
         </div>
       </header>
 
-      {/* Main Centered Setup Card */}
-      <main className="mx-auto flex w-full max-w-xl flex-1 flex-col justify-center px-4 py-8 sm:px-6 sm:py-12">
-        <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm shadow-slate-900/[0.04]">
-          {/* Product image banner */}
-          <div className="aspect-[16/7] w-full overflow-hidden bg-[#EEF2F6]">
-            {!imageFailed ? (
-              <img
-                src={PRODUCT_IMAGE_URL}
-                alt="Robotera Wi-Fi Extender"
-                referrerPolicy="no-referrer"
-                onError={() => setImageFailed(true)}
-                className="h-full w-full object-cover"
-              />
-            ) : (
-              <div className="flex h-full w-full items-center justify-center bg-slate-100 text-slate-400">
-                <Wifi className="h-10 w-10" aria-hidden="true" />
-              </div>
-            )}
-          </div>
+      {/* Balanced two-column desktop setup stage */}
+      <main className="mx-auto flex w-full max-w-5xl flex-1 flex-col justify-center px-5 py-8 sm:px-8 sm:py-12">
+        <div className="grid grid-cols-1 items-start gap-8 lg:grid-cols-[minmax(0,0.92fr)_minmax(0,1.08fr)] lg:gap-12">
+          {/* Left column: product visual, headline, pairing control, live setup checklist */}
+          <section className="space-y-6 lg:sticky lg:top-8">
+            <div className="aspect-[4/3] w-full overflow-hidden rounded-2xl bg-[#E7ECF2] ring-1 ring-inset ring-slate-900/[0.06]">
+              {!imageFailed ? (
+                <img
+                  src={PRODUCT_IMAGE_URL}
+                  alt="Robotera Wi-Fi Extender plugged into a modern wall outlet"
+                  referrerPolicy="no-referrer"
+                  onError={() => setImageFailed(true)}
+                  className="h-full w-full object-cover"
+                />
+              ) : (
+                <div className="flex h-full w-full flex-col items-center justify-center gap-2 bg-gradient-to-br from-slate-100 to-slate-200/70 text-slate-400">
+                  <Wifi className="h-10 w-10" aria-hidden="true" />
+                  <span className="text-xs font-medium text-slate-500">
+                    Robotera Wi-Fi Extender
+                  </span>
+                </div>
+              )}
+            </div>
 
-          <div className="space-y-6 p-6 sm:p-7">
-            {/* Pairing section */}
-            <div className="space-y-4">
-              <div>
-                <h2 className="text-lg font-semibold tracking-tight text-slate-900">
-                  Connect your extender
+            <div className="space-y-5">
+              <div className="space-y-2">
+                <h2 className="text-2xl font-semibold tracking-tight text-slate-900 sm:text-[28px] sm:leading-[1.18]">
+                  Connect your extender in minutes
                 </h2>
-                <p className="mt-1 text-sm text-slate-500">
-                  Power on your Robotera Wi-Fi Extender nearby, then pair over
-                  Bluetooth to configure Wi-Fi.
+                <p className="max-w-md text-[15px] leading-relaxed text-slate-600">
+                  Power on your Robotera extender nearby, pair it over Bluetooth,
+                  and share your home Wi-Fi credentials.
                 </p>
               </div>
 
@@ -721,7 +1078,7 @@ export default function App() {
                   type="button"
                   onClick={() => void handleConnect()}
                   disabled={connectionState === 'connecting'}
-                  className="inline-flex h-11 w-full items-center justify-center gap-2 rounded-lg bg-[#2563EB] px-5 text-sm font-semibold text-white transition-colors hover:bg-[#1D4ED8] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-600"
+                  className="inline-flex h-12 w-full items-center justify-center gap-2 rounded-xl bg-[#2563EB] px-6 text-sm font-semibold text-white transition-all duration-150 hover:bg-[#1D4ED8] active:scale-[0.99] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2563EB] focus-visible:ring-offset-2 focus-visible:ring-offset-[#F4F6F9] disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-600"
                 >
                   {connectionState === 'connecting' ? (
                     <>
@@ -736,17 +1093,27 @@ export default function App() {
                   )}
                 </button>
               ) : (
-                <div className="flex items-center justify-between gap-3 rounded-xl border border-emerald-200 bg-emerald-50/70 px-4 py-3">
-                  <div className="min-w-0">
-                    <p className="truncate text-sm font-semibold text-emerald-950">
-                      {deviceName || BLE_CONTRACT.namePrefix}
-                    </p>
-                    <p className="text-xs text-emerald-800">Ready for Wi-Fi setup</p>
+                <div className="animate-panel-reveal flex items-center justify-between gap-4 rounded-xl border border-emerald-200/80 bg-emerald-50/70 px-4 py-3.5">
+                  <div className="flex min-w-0 items-center gap-3">
+                    <span
+                      className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-emerald-600/12 text-emerald-700"
+                      aria-hidden="true"
+                    >
+                      <BluetoothConnected className="h-4 w-4" />
+                    </span>
+                    <div className="min-w-0">
+                      <p className="truncate text-sm font-semibold text-emerald-950">
+                        {deviceName || BLE_CONTRACT.namePrefix}
+                      </p>
+                      <p className="text-xs text-emerald-800">
+                        Paired and ready for setup
+                      </p>
+                    </div>
                   </div>
                   <button
                     type="button"
                     onClick={handleDisconnect}
-                    className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium text-slate-700 transition-colors hover:border-rose-200 hover:bg-rose-50 hover:text-rose-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 whitespace-nowrap"
+                    className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border border-emerald-200 bg-white px-3 text-xs font-medium text-slate-700 transition-colors hover:border-rose-200 hover:bg-rose-50 hover:text-rose-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2563EB] whitespace-nowrap"
                   >
                     <Power className="h-3.5 w-3.5" aria-hidden="true" />
                     <span>Disconnect</span>
@@ -754,11 +1121,57 @@ export default function App() {
                 </div>
               )}
 
-              {/* Short inline status feedback + one-click Reconnect & Retry on write/disconnect error */}
+              {/* Live 3-step setup guide driven by actual state */}
+              <ol className="divide-y divide-slate-200/70 border-t border-slate-200/70 pt-1">
+                {setupSteps.map((step) => (
+                  <li
+                    key={step.number}
+                    className="flex items-center gap-3.5 py-3"
+                  >
+                    <span
+                      className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-xs font-semibold tabular-nums transition-colors ${
+                        step.done
+                          ? 'bg-[#2563EB] text-white'
+                          : 'bg-slate-200/80 text-slate-600'
+                      }`}
+                      aria-hidden="true"
+                    >
+                      {step.done ? (
+                        <Check className="h-3.5 w-3.5 stroke-[2.5]" />
+                      ) : (
+                        step.number
+                      )}
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <p
+                        className={`text-sm font-medium leading-tight ${
+                          step.done ? 'text-slate-900' : 'text-slate-700'
+                        }`}
+                      >
+                        {step.title}
+                      </p>
+                      <p className="mt-0.5 truncate text-xs text-slate-500">
+                        {step.detail}
+                      </p>
+                    </div>
+                  </li>
+                ))}
+              </ol>
+            </div>
+          </section>
+
+          {/* Right column: single crisp elevated configuration sheet */}
+          <section className="rounded-2xl border border-slate-200/85 bg-white p-6 shadow-[0_1px_2px_rgba(15,23,42,0.03),0_18px_40px_-24px_rgba(15,23,42,0.14)] sm:p-8">
+            <form
+              onSubmit={(e) => void handleSubmit(e)}
+              noValidate
+              className="space-y-6"
+            >
+              {/* Inline status feedback + one-click Reconnect & Retry on write/disconnect error */}
               {feedback && (
                 <div
                   role={feedback.tone === 'error' ? 'alert' : 'status'}
-                  className={`space-y-2.5 rounded-lg border px-3.5 py-2.5 text-sm ${FEEDBACK_STYLES[feedback.tone]}`}
+                  className={`animate-panel-reveal space-y-2.5 rounded-xl border px-4 py-3 text-sm ${FEEDBACK_STYLES[feedback.tone]}`}
                 >
                   <div className="flex items-start gap-2.5">
                     {feedback.tone === 'loading' && (
@@ -785,7 +1198,9 @@ export default function App() {
                         aria-hidden="true"
                       />
                     )}
-                    <span className="leading-snug">{feedback.message}</span>
+                    <span className="leading-snug font-medium">
+                      {feedback.message}
+                    </span>
                   </div>
 
                   {canRetrySave && feedback.tone === 'error' && (
@@ -794,7 +1209,7 @@ export default function App() {
                         type="button"
                         onClick={() => void handleReconnectAndRetry()}
                         disabled={connectionState === 'connecting' || isSaving}
-                        className="inline-flex h-8 items-center gap-1.5 rounded-md border border-rose-300 bg-white px-3 text-xs font-semibold text-rose-800 transition-colors hover:bg-rose-100/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 disabled:opacity-50 whitespace-nowrap"
+                        className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-rose-300 bg-white px-3 text-xs font-semibold text-rose-800 transition-colors hover:bg-rose-100/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 disabled:opacity-50 whitespace-nowrap"
                       >
                         <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
                         <span>Reconnect &amp; Retry</span>
@@ -803,25 +1218,113 @@ export default function App() {
                   )}
                 </div>
               )}
-            </div>
 
-            <hr className="border-slate-100" />
+              {/* Section 1: Main Router */}
+              <fieldset disabled={fieldsDisabled} className="space-y-4">
+                <div className="space-y-0.5">
+                  <legend className="text-base font-semibold tracking-tight text-slate-900">
+                    Main Router
+                  </legend>
+                  <p className="text-xs text-slate-500">
+                    The existing Wi-Fi network your extender will connect to.
+                  </p>
+                </div>
 
-            {/* Provisioning Form */}
-            <form onSubmit={(e) => void handleSubmit(e)} noValidate className="space-y-5">
-              {/* Main Router */}
-              <fieldset disabled={fieldsDisabled} className="space-y-3.5">
-                <legend className="text-sm font-semibold text-slate-900">
-                  Main Router
-                </legend>
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-3">
+                    <label
+                      htmlFor="sta_ssid"
+                      className="block text-sm font-medium text-slate-700"
+                    >
+                      Wi-Fi Name (SSID)
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => void handleSearchWifi()}
+                      disabled={!isConnected || isScanning || isBusy}
+                      className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium text-slate-700 transition-colors hover:border-[#2563EB]/40 hover:bg-blue-50/70 hover:text-[#1D4ED8] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2563EB] disabled:cursor-not-allowed disabled:border-slate-200 disabled:bg-slate-50 disabled:text-slate-400 whitespace-nowrap"
+                    >
+                      {isScanning ? (
+                        <>
+                          <Loader2
+                            className="h-3.5 w-3.5 animate-spin text-[#2563EB]"
+                            aria-hidden="true"
+                          />
+                          <span>Searching...</span>
+                        </>
+                      ) : (
+                        <>
+                          <Search className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Search Wi-Fi</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
 
-                <div className="space-y-1.5">
-                  <label
-                    htmlFor="sta_ssid"
-                    className="block text-sm font-medium text-slate-700"
-                  >
-                    Wi-Fi Name (SSID)
-                  </label>
+                  {/* Clickable Wi-Fi scan results list (strongest first, deduplicated) */}
+                  {(isScanning || (hasScanned && isConnected)) && (
+                    <div className="animate-panel-reveal overflow-hidden rounded-xl border border-slate-200 bg-slate-50/60">
+                      {isScanning && networks.length === 0 ? (
+                        <div className="flex items-center gap-2.5 px-3.5 py-3 text-xs font-medium text-slate-600">
+                          <Loader2
+                            className="h-3.5 w-3.5 animate-spin text-[#2563EB]"
+                            aria-hidden="true"
+                          />
+                          <span>Searching...</span>
+                        </div>
+                      ) : networks.length === 0 ? (
+                        <p className="px-3.5 py-3 text-xs text-slate-500">
+                          No Wi-Fi networks found.
+                        </p>
+                      ) : (
+                        <ul className="log-scroll max-h-48 divide-y divide-slate-200/70 overflow-y-auto">
+                          {networks.map((net) => {
+                            const selected = config.sta_ssid === net.ssid;
+                            return (
+                              <li key={net.ssid}>
+                                <button
+                                  type="button"
+                                  onClick={() => handleSelectNetwork(net.ssid)}
+                                  className={`flex w-full items-center justify-between gap-3 px-3.5 py-2.5 text-left text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#2563EB] ${
+                                    selected
+                                      ? 'bg-blue-50 font-medium text-blue-950'
+                                      : 'bg-white/70 text-slate-800 hover:bg-blue-50/60'
+                                  }`}
+                                >
+                                  <span className="flex min-w-0 items-center gap-2.5">
+                                    <span
+                                      className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full ${
+                                        selected
+                                          ? 'bg-[#2563EB] text-white'
+                                          : 'text-slate-400'
+                                      }`}
+                                      aria-hidden="true"
+                                    >
+                                      {selected ? (
+                                        <Check className="h-2.5 w-2.5 stroke-[3]" />
+                                      ) : (
+                                        <Wifi className="h-3.5 w-3.5" />
+                                      )}
+                                    </span>
+                                    <span className="truncate">{net.ssid}</span>
+                                  </span>
+                                  <span className="flex shrink-0 items-center gap-2">
+                                    <span
+                                      className={`text-xs font-medium ${SIGNAL_LABEL_STYLES[net.label]}`}
+                                    >
+                                      {net.label}
+                                    </span>
+                                    <SignalBars label={net.label} />
+                                  </span>
+                                </button>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      )}
+                    </div>
+                  )}
+
                   <input
                     id="sta_ssid"
                     type="text"
@@ -831,14 +1334,14 @@ export default function App() {
                     value={config.sta_ssid}
                     onChange={(e) => handleFieldChange('sta_ssid', e.target.value)}
                     aria-invalid={Boolean(errors.sta_ssid)}
-                    className={`h-11 w-full rounded-lg border px-3.5 text-sm transition-colors focus:outline-none focus:ring-2 focus:ring-blue-600/20 disabled:cursor-not-allowed disabled:border-slate-200 disabled:bg-slate-50 disabled:text-slate-500 ${
-                      errors.sta_ssid
-                        ? 'border-rose-400 bg-white text-slate-900 placeholder-slate-400 focus:border-rose-500'
-                        : 'border-slate-300 bg-white text-slate-900 placeholder-slate-400 focus:border-blue-600'
+                    className={`${inputBase} px-3.5 ${
+                      errors.sta_ssid ? inputError : inputNormal
                     }`}
                   />
                   {errors.sta_ssid && (
-                    <p className="text-xs font-medium text-rose-600">{errors.sta_ssid}</p>
+                    <p className="text-xs font-medium text-rose-600">
+                      {errors.sta_ssid}
+                    </p>
                   )}
                 </div>
 
@@ -851,6 +1354,7 @@ export default function App() {
                   </label>
                   <div className="relative">
                     <input
+                      ref={staPassInputRef}
                       id="sta_pass"
                       type={showStaPass ? 'text' : 'password'}
                       autoComplete="new-password"
@@ -858,18 +1362,20 @@ export default function App() {
                       value={config.sta_pass}
                       onChange={(e) => handleFieldChange('sta_pass', e.target.value)}
                       aria-invalid={Boolean(errors.sta_pass)}
-                      className={`h-11 w-full rounded-lg border pl-3.5 pr-11 text-sm transition-colors focus:outline-none focus:ring-2 focus:ring-blue-600/20 disabled:cursor-not-allowed disabled:border-slate-200 disabled:bg-slate-50 disabled:text-slate-500 ${
-                        errors.sta_pass
-                          ? 'border-rose-400 bg-white text-slate-900 placeholder-slate-400 focus:border-rose-500'
-                          : 'border-slate-300 bg-white text-slate-900 placeholder-slate-400 focus:border-blue-600'
+                      className={`${inputBase} pl-3.5 pr-11 ${
+                        errors.sta_pass ? inputError : inputNormal
                       }`}
                     />
                     <button
                       type="button"
                       disabled={fieldsDisabled}
                       onClick={() => setShowStaPass((prev) => !prev)}
-                      aria-label={showStaPass ? 'Hide router password' : 'Show router password'}
-                      className="absolute right-1 top-1/2 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-md text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 disabled:cursor-not-allowed disabled:text-slate-400"
+                      aria-label={
+                        showStaPass
+                          ? 'Hide router password'
+                          : 'Show router password'
+                      }
+                      className="absolute right-1.5 top-1/2 flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-lg text-slate-500 transition-colors hover:bg-slate-200/60 hover:text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2563EB] disabled:cursor-not-allowed disabled:text-slate-400"
                     >
                       {showStaPass ? (
                         <EyeOff className="h-4 w-4" aria-hidden="true" />
@@ -879,18 +1385,25 @@ export default function App() {
                     </button>
                   </div>
                   {errors.sta_pass && (
-                    <p className="text-xs font-medium text-rose-600">{errors.sta_pass}</p>
+                    <p className="text-xs font-medium text-rose-600">
+                      {errors.sta_pass}
+                    </p>
                   )}
                 </div>
               </fieldset>
 
               <hr className="border-slate-100" />
 
-              {/* Extender Hotspot */}
-              <fieldset disabled={fieldsDisabled} className="space-y-3.5">
-                <legend className="text-sm font-semibold text-slate-900">
-                  Extender Hotspot
-                </legend>
+              {/* Section 2: Extender Hotspot */}
+              <fieldset disabled={fieldsDisabled} className="space-y-4">
+                <div className="space-y-0.5">
+                  <legend className="text-base font-semibold tracking-tight text-slate-900">
+                    Extender Hotspot
+                  </legend>
+                  <p className="text-xs text-slate-500">
+                    The new Wi-Fi network your phones and laptops will join.
+                  </p>
+                </div>
 
                 <div className="space-y-1.5">
                   <label
@@ -908,14 +1421,14 @@ export default function App() {
                     value={config.ap_ssid}
                     onChange={(e) => handleFieldChange('ap_ssid', e.target.value)}
                     aria-invalid={Boolean(errors.ap_ssid)}
-                    className={`h-11 w-full rounded-lg border px-3.5 text-sm transition-colors focus:outline-none focus:ring-2 focus:ring-blue-600/20 disabled:cursor-not-allowed disabled:border-slate-200 disabled:bg-slate-50 disabled:text-slate-500 ${
-                      errors.ap_ssid
-                        ? 'border-rose-400 bg-white text-slate-900 placeholder-slate-400 focus:border-rose-500'
-                        : 'border-slate-300 bg-white text-slate-900 placeholder-slate-400 focus:border-blue-600'
+                    className={`${inputBase} px-3.5 ${
+                      errors.ap_ssid ? inputError : inputNormal
                     }`}
                   />
                   {errors.ap_ssid && (
-                    <p className="text-xs font-medium text-rose-600">{errors.ap_ssid}</p>
+                    <p className="text-xs font-medium text-rose-600">
+                      {errors.ap_ssid}
+                    </p>
                   )}
                 </div>
 
@@ -948,18 +1461,20 @@ export default function App() {
                       value={config.ap_pass}
                       onChange={(e) => handleFieldChange('ap_pass', e.target.value)}
                       aria-invalid={Boolean(errors.ap_pass)}
-                      className={`h-11 w-full rounded-lg border pl-3.5 pr-11 text-sm transition-colors focus:outline-none focus:ring-2 focus:ring-blue-600/20 disabled:cursor-not-allowed disabled:border-slate-200 disabled:bg-slate-50 disabled:text-slate-500 ${
-                        errors.ap_pass
-                          ? 'border-rose-400 bg-white text-slate-900 placeholder-slate-400 focus:border-rose-500'
-                          : 'border-slate-300 bg-white text-slate-900 placeholder-slate-400 focus:border-blue-600'
+                      className={`${inputBase} pl-3.5 pr-11 ${
+                        errors.ap_pass ? inputError : inputNormal
                       }`}
                     />
                     <button
                       type="button"
                       disabled={fieldsDisabled}
                       onClick={() => setShowApPass((prev) => !prev)}
-                      aria-label={showApPass ? 'Hide extender password' : 'Show extender password'}
-                      className="absolute right-1 top-1/2 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-md text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 disabled:cursor-not-allowed disabled:text-slate-400"
+                      aria-label={
+                        showApPass
+                          ? 'Hide extender password'
+                          : 'Show extender password'
+                      }
+                      className="absolute right-1.5 top-1/2 flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-lg text-slate-500 transition-colors hover:bg-slate-200/60 hover:text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2563EB] disabled:cursor-not-allowed disabled:text-slate-400"
                     >
                       {showApPass ? (
                         <EyeOff className="h-4 w-4" aria-hidden="true" />
@@ -968,98 +1483,130 @@ export default function App() {
                       )}
                     </button>
                   </div>
+
+                  {/* Subtle min-length meter */}
+                  <div
+                    className="h-1 w-full overflow-hidden rounded-full bg-slate-100"
+                    aria-hidden="true"
+                  >
+                    <div
+                      className={`h-full rounded-full transition-all duration-200 ${
+                        apPassLength === 0
+                          ? 'bg-transparent'
+                          : apPassLength >= 8
+                          ? 'bg-emerald-500'
+                          : 'bg-amber-500'
+                      }`}
+                      style={{ width: `${apPassProgress}%` }}
+                    />
+                  </div>
+
                   {errors.ap_pass ? (
-                    <p className="text-xs font-medium text-rose-600">{errors.ap_pass}</p>
+                    <p className="text-xs font-medium text-rose-600">
+                      {errors.ap_pass}
+                    </p>
                   ) : (
-                    <p className="text-xs text-slate-500">Minimum 8 characters.</p>
+                    <p className="text-xs text-slate-500">
+                      Use at least 8 characters to protect your hotspot.
+                    </p>
                   )}
                 </div>
               </fieldset>
 
-              <button
-                type="submit"
-                disabled={saveButtonDisabled}
-                className="inline-flex h-11 w-full items-center justify-center gap-2 rounded-lg bg-[#2563EB] px-5 text-sm font-semibold text-white transition-colors hover:bg-[#1D4ED8] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-600"
-              >
-                {isSaving ? (
-                  <>
-                    <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                    <span>Saving...</span>
-                  </>
-                ) : (
-                  <span>Save &amp; Restart Device</span>
-                )}
-              </button>
-
-              {/* Secondary/danger Forget Device (Factory Reset) action when connected */}
-              {isConnected && (
-                <div className="pt-1">
-                  {!confirmForget ? (
-                    <button
-                      type="button"
-                      onClick={() => setConfirmForget(true)}
-                      disabled={isBusy}
-                      className="inline-flex h-10 w-full items-center justify-center gap-2 rounded-lg border border-rose-200 bg-white px-4 text-sm font-medium text-rose-700 transition-colors hover:bg-rose-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 disabled:cursor-not-allowed disabled:opacity-50"
-                    >
-                      {isForgetting ? (
-                        <>
-                          <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                          <span>Erasing saved Wi-Fi...</span>
-                        </>
-                      ) : (
-                        <>
-                          <Trash2 className="h-4 w-4" aria-hidden="true" />
-                          <span>Forget Device</span>
-                        </>
-                      )}
-                    </button>
+              <div className="space-y-3 pt-1">
+                <button
+                  type="submit"
+                  disabled={saveButtonDisabled}
+                  className="inline-flex h-12 w-full items-center justify-center gap-2 rounded-xl bg-[#2563EB] px-6 text-sm font-semibold text-white transition-all duration-150 hover:bg-[#1D4ED8] active:scale-[0.99] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2563EB] focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:bg-slate-100 disabled:text-slate-400"
+                >
+                  {isSaving ? (
+                    <>
+                      <Loader2
+                        className="h-4 w-4 animate-spin"
+                        aria-hidden="true"
+                      />
+                      <span>Saving...</span>
+                    </>
                   ) : (
-                    <div
-                      role="alertdialog"
-                      aria-labelledby="forget-confirm-title"
-                      className="space-y-3 rounded-xl border border-rose-200 bg-rose-50/80 p-4"
-                    >
-                      <div className="space-y-1">
-                        <p
-                          id="forget-confirm-title"
-                          className="text-sm font-semibold text-rose-950"
-                        >
-                          Erase saved Wi-Fi and reset?
-                        </p>
-                        <p className="text-xs leading-relaxed text-rose-900">
-                          All saved Wi-Fi credentials will be erased from this
-                          extender and it will restart into setup mode.
-                        </p>
-                      </div>
-                      <div className="flex flex-wrap items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => void handleForgetDevice()}
-                          disabled={isBusy}
-                          className="inline-flex h-9 items-center justify-center gap-1.5 rounded-lg bg-rose-600 px-3.5 text-xs font-semibold text-white transition-colors hover:bg-rose-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 disabled:opacity-50 whitespace-nowrap"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                          <span>Confirm Reset</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setConfirmForget(false)}
-                          disabled={isBusy}
-                          className="inline-flex h-9 items-center justify-center rounded-lg border border-slate-200 bg-white px-3.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 disabled:opacity-50 whitespace-nowrap"
-                        >
-                          Cancel
-                        </button>
-                      </div>
-                    </div>
+                    <span>Save &amp; Restart Device</span>
                   )}
-                </div>
-              )}
+                </button>
+
+                {/* Quiet factory reset action when connected */}
+                {isConnected && (
+                  <div className="pt-2">
+                    {!confirmForget ? (
+                      <div className="flex justify-center">
+                        <button
+                          type="button"
+                          onClick={() => setConfirmForget(true)}
+                          disabled={isBusy}
+                          className="inline-flex h-9 items-center justify-center gap-1.5 rounded-lg px-3 text-xs font-medium text-slate-500 transition-colors hover:bg-rose-50 hover:text-rose-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap"
+                        >
+                          {isForgetting ? (
+                            <>
+                              <Loader2
+                                className="h-3.5 w-3.5 animate-spin"
+                                aria-hidden="true"
+                              />
+                              <span>Erasing saved Wi-Fi...</span>
+                            </>
+                          ) : (
+                            <>
+                              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                              <span>Reset device</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    ) : (
+                      <div
+                        role="alertdialog"
+                        aria-labelledby="forget-confirm-title"
+                        className="animate-panel-reveal space-y-3 rounded-xl border border-rose-200 bg-rose-50/75 p-4"
+                      >
+                        <div className="space-y-1">
+                          <p
+                            id="forget-confirm-title"
+                            className="text-sm font-semibold text-rose-950"
+                          >
+                            Erase saved Wi-Fi and reset?
+                          </p>
+                          <p className="text-xs leading-relaxed text-rose-900">
+                            All saved Wi-Fi credentials will be erased from this
+                            extender and it will restart into setup mode.
+                          </p>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => void handleForgetDevice()}
+                            disabled={isBusy}
+                            className="inline-flex h-9 items-center justify-center gap-1.5 rounded-lg bg-rose-600 px-3.5 text-xs font-semibold text-white transition-colors hover:bg-rose-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 disabled:opacity-50 whitespace-nowrap"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>Confirm Reset</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmForget(false)}
+                            disabled={isBusy}
+                            className="inline-flex h-9 items-center justify-center rounded-lg border border-slate-200 bg-white px-3.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2563EB] disabled:opacity-50 whitespace-nowrap"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
             </form>
-          </div>
+          </section>
         </div>
 
-        {/* One-line browser/HTTPS requirement note */}
-        <p className="mt-4 text-center text-xs text-slate-500">
+        {/* Quiet one-line browser/HTTPS requirement note */}
+        <p className="mt-8 text-center text-xs text-slate-500 lg:mt-10">
           Requires Chrome or Edge over HTTPS (Android, Windows, macOS).
         </p>
       </main>

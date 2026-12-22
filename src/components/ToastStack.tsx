@@ -46,7 +46,7 @@ export function ToastStack({ toasts, onDismiss }: ToastStackProps) {
     <div
       aria-live="polite"
       aria-atomic="false"
-      className="fixed bottom-4 right-4 z-50 flex w-[calc(100vw-2rem)] max-w-sm flex-col gap-2.5 pointer-events-none"
+      className="fixed bottom-5 right-5 z-50 flex w-[calc(100vw-2.5rem)] max-w-sm flex-col gap-2.5 pointer-events-none"
     >
       {toasts.map((toast) => {
         const style = KIND_STYLES[toast.kind];
@@ -54,7 +54,7 @@ export function ToastStack({ toasts, onDismiss }: ToastStackProps) {
           <div
             key={toast.id}
             role={toast.kind === 'error' ? 'alert' : 'status'}
-            className={`animate-toast-enter pointer-events-auto flex items-start gap-3 rounded-xl border ${style.border} bg-white px-4 py-3 shadow-lg shadow-slate-900/10`}
+            className={`animate-toast-enter pointer-events-auto flex items-start gap-3 rounded-xl border ${style.border} bg-white/95 px-4 py-3 backdrop-blur-md shadow-[0_8px_24px_-8px_rgba(15,23,42,0.16)]`}
           >
             <div className={`mt-0.5 shrink-0 ${style.iconColor}`} aria-hidden="true">
               {toast.kind === 'loading' && <Loader2 className="h-4 w-4 animate-spin" />}
